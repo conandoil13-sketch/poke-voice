@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Poke Cry Analyzer</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="app-header">
+        <p class="app-eyebrow">Prototype</p>
+        <h1 class="app-title">Poke Cry Analyzer</h1>
+      </header>
+
+      <main id="appRoot" class="app-main">
+        <section
+          id="fanNoticeScreen"
+          class="screen is-active"
+          data-screen="fanNotice"
+          aria-labelledby="fanNoticeTitle"
+        >
+          <div class="fan-notice-shell">
+            <div class="fan-notice-noise" aria-hidden="true"></div>
+            <div class="card screen-card fan-notice-card">
+              <div class="fan-notice-orbs" aria-hidden="true">
+                <span class="fan-notice-orb fan-notice-orb-primary"></span>
+                <span class="fan-notice-orb fan-notice-orb-secondary"></span>
+              </div>
+              <p class="fan-notice-badge">UNOFFICIAL FAN PROJECT</p>
+              <h2 id="fanNoticeTitle">비공식 팬메이드 안내</h2>
+              <p class="fan-notice-intro">
+                이 프로젝트는 포켓몬 울음소리 감성을 재해석한 팬메이드 실험 웹앱입니다.
+              </p>
+
+              <div class="notice-language-group" aria-label="Fan project notice">
+                <article class="notice-language-card">
+                  <h3>한국어</h3>
+                  <p>이 사이트는 비공식 팬메이드 프로젝트입니다.</p>
+                  <p>
+                    Pokémon, 포켓몬 이름, 이미지, 울음소리는 Nintendo / Creatures /
+                    GAME FREAK / The Pokémon Company의 권리입니다.
+                  </p>
+                  <p>본 사이트는 학습 및 팬 콘텐츠 목적으로 제작되었습니다.</p>
+                </article>
+
+                <article class="notice-language-card">
+                  <h3>English</h3>
+                  <p>This is an unofficial fan-made project.</p>
+                  <p>
+                    Pokémon names, images, and cries are trademarks and
+                    copyrighted works of Nintendo, Creatures, GAME FREAK, and
+                    The Pokémon Company.
+                  </p>
+                  <p>
+                    This site is made for learning and fan-content purposes only.
+                  </p>
+                </article>
+
+                <article class="notice-language-card">
+                  <h3>日本語</h3>
+                  <p>このサイトは非公式のファンメイドプロジェクトです。</p>
+                  <p>
+                    ポケモンの名前、画像、鳴き声は Nintendo / Creatures / GAME
+                    FREAK / The Pokémon Company に帰属します。
+                  </p>
+                  <p>
+                    本サイトは学習およびファンコンテンツ目的で制作されています。
+                  </p>
+                </article>
+              </div>
+
+              <button class="button button-primary" data-screen-target="home">
+                확인하고 시작하기
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section
+          id="homeScreen"
+          class="screen home-screen"
+          data-screen="home"
+          aria-labelledby="homeTitle"
+          hidden
+        >
+          <div class="card screen-card home-card">
+            <div class="home-orbs" aria-hidden="true">
+              <span class="home-orb home-orb-primary"></span>
+              <span class="home-orb home-orb-secondary"></span>
+            </div>
+            <div class="home-panel home-panel-top">
+              <p class="home-kicker">VOICE RESEARCH LAB</p>
+              <h2 id="homeTitle" class="home-title">POKÉ CRY ANALYZER</h2>
+              <p class="home-subtitle">포켓몬 울음소리 분석기</p>
+              <p class="home-tagline">인간의 언어를 포기하면 어떤 타입이 될까?</p>
+            </div>
+
+            <div class="home-mic-zone">
+              <button
+                class="home-screen-button"
+                type="button"
+                data-screen-target="record"
+                aria-label="울음소리 녹음하기"
+              >
+                <span class="home-screen-bezel" aria-hidden="true"></span>
+                <span class="home-screen-display">
+                  <span class="home-screen-ring home-screen-ring-outer" aria-hidden="true"></span>
+                  <span class="home-screen-ring home-screen-ring-middle" aria-hidden="true"></span>
+                  <span class="home-screen-mic-icon" aria-hidden="true">
+                    <span class="home-mic-core"></span>
+                    <span class="home-mic-stem"></span>
+                  </span>
+                  <span class="home-screen-label">TAP TO RECORD</span>
+                </span>
+              </button>
+            </div>
+
+            <div class="home-panel home-panel-bottom">
+              <p class="home-generation-note">1~5세대 포켓몬 울음소리 기준</p>
+              <button class="button home-cta-button" data-screen-target="record">
+                울음소리 녹음하기
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section
+          id="recordScreen"
+          class="screen record-screen"
+          data-screen="record"
+          aria-labelledby="recordTitle"
+          hidden
+        >
+          <div class="card screen-card record-card">
+            <div class="record-orbs" aria-hidden="true">
+              <span class="record-orb record-orb-primary"></span>
+              <span class="record-orb record-orb-secondary"></span>
+            </div>
+
+            <div class="record-panel record-panel-top">
+              <p class="record-kicker">VOICE CAPTURE ROOM</p>
+              <h2 id="recordTitle" class="record-title">울음소리 녹음 준비</h2>
+              <div class="record-guidelines">
+                <p>3초 동안 최대한 포켓몬처럼 울어주세요.</p>
+                <p>사람 말 금지.</p>
+                <p>삐카삐카 금지. 본인 울음소리로 승부하세요.</p>
+              </div>
+            </div>
+
+            <div class="record-monitor">
+              <div class="record-monitor-frame">
+                <div class="record-monitor-screen">
+                  <div id="recordEdgeGlow" class="record-edge-glow" aria-hidden="true"></div>
+                  <div id="countdownDisplay" class="record-countdown" aria-live="polite">3</div>
+                  <canvas
+                    id="recordWaveformCanvas"
+                    class="record-waveform"
+                    width="320"
+                    height="120"
+                    aria-label="더미 실시간 파형"
+                  ></canvas>
+                </div>
+              </div>
+            </div>
+
+            <div class="record-panel record-panel-bottom">
+              <p id="recordStatusMessage" class="record-status-message" aria-live="polite"></p>
+              <div class="button-group record-button-group">
+                <button id="startRecordingButton" class="button button-primary" type="button">
+                  녹음 시작
+                </button>
+                <button class="button" data-screen-target="home">처음으로</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section
+          id="analyzingScreen"
+          class="screen analyzing-screen"
+          data-screen="analyzing"
+          aria-labelledby="analyzingTitle"
+          hidden
+        >
+          <div class="card screen-card analyzing-card">
+            <div class="analyzing-orbs" aria-hidden="true">
+              <span class="analyzing-orb analyzing-orb-primary"></span>
+              <span class="analyzing-orb analyzing-orb-secondary"></span>
+            </div>
+
+            <div class="analyzing-panel analyzing-panel-top">
+              <p class="analyzing-kicker">VOICE SAMPLE ANALYZING...</p>
+              <h2 id="analyzingTitle" class="analyzing-title">분석 연산 진행 중</h2>
+              <p class="analyzing-subtitle">HUMAN VOICE → POKEMON CRY</p>
+            </div>
+
+            <div class="analyzing-monitor">
+              <div class="analyzing-monitor-frame">
+                <div class="analyzing-monitor-screen">
+                  <div class="analyzing-scanner" aria-hidden="true">
+                    <div class="analyzing-scanner-ring analyzing-scanner-ring-outer"></div>
+                    <div class="analyzing-scanner-ring analyzing-scanner-ring-middle"></div>
+                    <div class="analyzing-scanner-ring analyzing-scanner-ring-inner"></div>
+                    <div id="analyzingScannerTargets" class="analyzing-scanner-targets"></div>
+                    <div class="analyzing-scanner-sweep"></div>
+                    <div class="analyzing-scanner-core"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="analyzing-panel analyzing-panel-bottom">
+              <p id="analyzingStepText" class="analyzing-step-text" aria-live="polite">
+                음역대 측정 중...
+              </p>
+              <div class="analyzing-progress-track" aria-hidden="true">
+                <div id="analyzingProgressBar" class="analyzing-progress-fill"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section
+          id="resultScreen"
+          class="screen result-screen"
+          data-screen="result"
+          aria-labelledby="resultTitle"
+          hidden
+        >
+          <div class="card screen-card result-card">
+            <div class="result-orbs" aria-hidden="true">
+              <span class="result-orb result-orb-primary"></span>
+              <span class="result-orb result-orb-secondary"></span>
+            </div>
+
+            <div class="result-panel result-panel-top">
+              <p class="result-kicker">FINAL TYPE SYNTHESIS</p>
+              <h2 id="resultTitle" class="result-title">최종 울음소리 타입</h2>
+              <div class="result-type-badge">
+                <span id="resultPrimaryType" class="result-type-pill type-ghost">고스트</span>
+                <span id="resultTypeDivider" class="result-type-divider">/</span>
+                <span id="resultSecondaryType" class="result-type-pill type-electric">전기</span>
+              </div>
+              <p id="resultTypeTitle" class="result-type-title">심야의 번개형</p>
+            </div>
+
+            <div class="result-reasoning">
+              <article class="result-match-card result-match-card-top">
+                <div class="result-match-media is-loading" id="resultMatch1Media">
+                  <div class="result-match-skeleton" aria-hidden="true"></div>
+                  <img
+                    id="resultMatch1Image"
+                    class="result-match-image"
+                    src="./assets/ui/fallback-monster.svg"
+                    alt="1위 포켓몬 이미지"
+                    loading="lazy"
+                  />
+                </div>
+                <p class="result-match-rank">1위 매칭</p>
+                <div class="result-match-header">
+                  <h3 id="resultMatch1Name">팬텀</h3>
+                  <div class="result-match-meta">
+                    <span id="resultMatch1Types" class="result-match-types">고스트 / 독</span>
+                    <span id="resultMatch1Id">No.094</span>
+                  </div>
+                </div>
+                <p id="resultMatch1Score" class="result-match-score">유사도 86%</p>
+                <p id="resultMatch1Source" class="result-match-source type-ghost">타입 소스: 고스트</p>
+                <button
+                  id="playMatch1CryButton"
+                  class="button result-match-cry-button"
+                  type="button"
+                >
+                  울음소리
+                </button>
+              </article>
+
+              <article class="result-match-card result-match-card-second">
+                <div class="result-match-media is-loading" id="resultMatch2Media">
+                  <div class="result-match-skeleton" aria-hidden="true"></div>
+                  <img
+                    id="resultMatch2Image"
+                    class="result-match-image"
+                    src="./assets/ui/fallback-monster.svg"
+                    alt="2위 포켓몬 이미지"
+                    loading="lazy"
+                  />
+                </div>
+                <p class="result-match-rank">2위 매칭</p>
+                <div class="result-match-header">
+                  <h3 id="resultMatch2Name">피카츄</h3>
+                  <div class="result-match-meta">
+                    <span id="resultMatch2Types" class="result-match-types">전기</span>
+                    <span id="resultMatch2Id">No.025</span>
+                  </div>
+                </div>
+                <p id="resultMatch2Score" class="result-match-score">유사도 79%</p>
+                <p id="resultMatch2Source" class="result-match-source type-electric">타입 소스: 전기</p>
+                <button
+                  id="playMatch2CryButton"
+                  class="button result-match-cry-button"
+                  type="button"
+                >
+                  울음소리
+                </button>
+              </article>
+            </div>
+
+            <div class="result-panel result-panel-bottom">
+              <div class="result-audio-buttons">
+                <button id="playOriginalAudioButton" class="button result-audio-button" type="button">
+                  내 원본 듣기
+                </button>
+                <button id="playConvertedAudioButton" class="button result-audio-button" type="button">
+                  변환된 울음소리 듣기
+                </button>
+                <button id="playTopMatchCryButton" class="button result-audio-button" type="button">
+                  실제 울음소리 듣기
+                </button>
+              </div>
+              <div class="result-action-buttons">
+                <button id="saveResultImageButton" class="button button-primary" type="button">
+                  결과 이미지 저장
+                </button>
+                <button class="button" data-screen-target="home">다시 분석하기</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <div id="toastViewport" class="toast-viewport" aria-live="polite" aria-atomic="true"></div>
+
+    <script src="./main.js"></script>
+  </body>
+</html>

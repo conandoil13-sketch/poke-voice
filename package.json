@@ -1,0 +1,12 @@
+{
+  "name": "poke-cry-analyzer",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:pokemon-meta": "node scripts/build-pokemon-meta.js",
+    "analyze:cries": "node scripts/analyze-cries.js"
+  },
+  "dependencies": {
+    "audio-decode": "^2.2.3"
+  }
+}
