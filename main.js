@@ -73,6 +73,8 @@ const similarityWeights = {
   crestFactor: 0.9,
   spectralSpread: 1.0,
   midBandPresence: 0.82,
+  pitchMean: 1.18,
+  pitchRange: 0.84,
 };
 
 const fallbackTypeNames = {
@@ -496,13 +498,22 @@ function getMatchRepeatPenalty(matchName) {
   return 1 / (1 + seenCount * 0.42);
 }
 
+function getRecentTypeHits(typeName) {
+  const recentRuns = appState.debugStats.recentRuns || [];
+  return recentRuns.reduce((sum, run) => {
+    const hitCount = (run?.finalTypes || []).filter((value) => value === typeToKo(typeName)).length;
+    return sum + hitCount;
+  }, 0);
+}
+
 function getTypeRepeatPenalty(typeName) {
   const typeCounts = appState.debugStats.finalTypeCounts || {};
   const matchingTypeCount = Object.entries(typeCounts).reduce((sum, [key, count]) => {
     return key.split("+").includes(typeName) ? sum + count : sum;
   }, 0);
+  const recentTypeHits = getRecentTypeHits(typeName);
 
-  return 1 / (1 + matchingTypeCount * 0.16);
+  return Math.max(0.68, 1 / (1 + matchingTypeCount * 0.2 + recentTypeHits * 0.16));
 }
 
 function getGenerationDiversityBoost(generation) {
@@ -512,7 +523,7 @@ function getGenerationDiversityBoost(generation) {
     return sum + hitCount;
   }, 0);
 
-  return Math.max(0.76, 1 - recentGenerationHits * 0.08);
+  return Math.max(0.66, 1 - recentGenerationHits * 0.12);
 }
 
 function getRecentStylePenalty(styleName) {
@@ -534,10 +545,20 @@ function getEggGroupDiversityBoost(eggGroups) {
   }
 
   const eggGroupCounts = appState.debugStats.eggGroupCounts || {};
+  const recentRuns = appState.debugStats.recentRuns || [];
   const totalHits = groupNames.reduce((sum, groupName) => sum + (eggGroupCounts[groupName] || 0), 0);
+  const recentHits = groupNames.reduce((sum, groupName) => {
+    return (
+      sum +
+      recentRuns.reduce((runSum, run) => {
+        return runSum + ((run?.eggGroups || []).includes(groupName) ? 1 : 0);
+      }, 0)
+    );
+  }, 0);
   const averageHits = totalHits / groupNames.length;
+  const averageRecentHits = recentHits / groupNames.length;
 
-  return Math.max(0.8, 1 - averageHits * 0.06);
+  return Math.max(0.68, 1 - averageHits * 0.05 - averageRecentHits * 0.08);
 }
 
 function blendFeatureSets(primaryFeatures, secondaryFeatures, primaryWeight = 0.72) {
@@ -1236,6 +1257,34 @@ function computeMatchDistance(userFeatures, pokemonFeatures, weights, datasetSta
   return Math.max(0, normalizedDistance * (1 - patternBonus) - signatureBonus);
 }
 
+function applyPitchPostAdjustment(baseDistance, userFeatures, pokemonFeatures) {
+  const userPitchMean = userFeatures?.pitchMean;
+  const pokemonPitchMean = pokemonFeatures?.pitchMean;
+  const userPitchRange = userFeatures?.pitchRange;
+  const pokemonPitchRange = pokemonFeatures?.pitchRange;
+
+  if (
+    typeof userPitchMean !== "number" ||
+    typeof pokemonPitchMean !== "number" ||
+    typeof userPitchRange !== "number" ||
+    typeof pokemonPitchRange !== "number"
+  ) {
+    return baseDistance;
+  }
+
+  const pitchMeanDelta = Math.abs(userPitchMean - pokemonPitchMean);
+  const pitchRangeDelta = Math.abs(userPitchRange - pokemonPitchRange);
+  const severeMismatchPenalty = pitchMeanDelta > 0.26 ? (pitchMeanDelta - 0.26) * 0.34 : 0;
+  const moderatePenalty = pitchMeanDelta * 0.16 + pitchRangeDelta * 0.08;
+  const closePitchBonus =
+    pitchMeanDelta < 0.08 ? (0.08 - pitchMeanDelta) * 0.16 : 0;
+
+  return Math.max(
+    0,
+    baseDistance * (1 + moderatePenalty + severeMismatchPenalty) - closePitchBonus,
+  );
+}
+
 function mapDistancesToSimilarities(matches) {
   if (!matches.length) {
     return [];
@@ -1351,19 +1400,21 @@ function selectDiverseTopMatches(matches) {
 
     let pairBonus = 1;
     if (candidate.typeSource === firstMatch.typeSource) {
-      pairBonus *= 0.9;
+      pairBonus *= 0.86;
     } else {
-      pairBonus *= 1.08;
+      pairBonus *= 1.12;
     }
 
     if (candidate.generation !== firstMatch.generation) {
-      pairBonus *= 1.04;
+      pairBonus *= 1.07;
+    } else {
+      pairBonus *= 0.96;
     }
 
     const firstEggGroups = new Set((firstMatch.eggGroups || []).filter(Boolean));
     const candidateEggGroups = (candidate.eggGroups || []).filter(Boolean);
     const sharesEggGroup = candidateEggGroups.some((groupName) => firstEggGroups.has(groupName));
-    pairBonus *= sharesEggGroup ? 0.97 : 1.05;
+    pairBonus *= sharesEggGroup ? 0.92 : 1.08;
 
     return {
       ...candidate,
@@ -1458,11 +1509,10 @@ async function calculateTopMatches(userFeatures) {
         eggGroups: pokemonMeta.eggGroups || [],
         eggGroupSource: pokemonMeta.eggGroupSource || null,
         typeSource: pokemonMeta.types[0],
-        distance: computeMatchDistance(
+        distance: applyPitchPostAdjustment(
+          computeMatchDistance(userFeatures, pokemonFeatures, similarityWeights, datasetStats),
           userFeatures,
           pokemonFeatures,
-          similarityWeights,
-          datasetStats,
         ),
       };
     })
@@ -1981,6 +2031,90 @@ function computeSpectralDescriptors(samples, sampleRate) {
   };
 }
 
+function estimateFramePitch(frame, sampleRate, minHz = 80, maxHz = 1400) {
+  if (!frame.length) {
+    return 0;
+  }
+
+  let mean = 0;
+  for (let index = 0; index < frame.length; index += 1) {
+    mean += frame[index];
+  }
+  mean /= frame.length;
+
+  const centered = new Float32Array(frame.length);
+  let energy = 0;
+  for (let index = 0; index < frame.length; index += 1) {
+    const value = frame[index] - mean;
+    centered[index] = value;
+    energy += value * value;
+  }
+
+  if (energy < 1e-5) {
+    return 0;
+  }
+
+  const minLag = Math.max(2, Math.floor(sampleRate / maxHz));
+  const maxLag = Math.min(frame.length - 2, Math.floor(sampleRate / minHz));
+  if (maxLag <= minLag) {
+    return 0;
+  }
+
+  let bestLag = 0;
+  let bestCorrelation = 0;
+
+  for (let lag = minLag; lag <= maxLag; lag += 1) {
+    let sum = 0;
+    for (let index = 0; index < frame.length - lag; index += 1) {
+      sum += centered[index] * centered[index + lag];
+    }
+
+    const normalizedCorrelation = sum / energy;
+    if (normalizedCorrelation > bestCorrelation) {
+      bestCorrelation = normalizedCorrelation;
+      bestLag = lag;
+    }
+  }
+
+  if (!bestLag || bestCorrelation < 0.22) {
+    return 0;
+  }
+
+  return sampleRate / bestLag;
+}
+
+function computePitchDescriptors(samples, sampleRate) {
+  const windows = buildAnalysisWindows(samples, sampleRate)
+    .sort((a, b) => b.rms - a.rms)
+    .slice(0, 8);
+
+  const pitchFrames = windows
+    .map((window) => ({
+      pitchHz: estimateFramePitch(window.frame, sampleRate),
+      weight: Math.max(0.0001, window.rms),
+    }))
+    .filter((frame) => frame.pitchHz > 0);
+
+  if (!pitchFrames.length) {
+    return {
+      pitchMeanHz: 0,
+      pitchRangeHz: 0,
+    };
+  }
+
+  const totalWeight = pitchFrames.reduce((sum, frame) => sum + frame.weight, 0);
+  const pitchMeanHz =
+    pitchFrames.reduce((sum, frame) => sum + frame.pitchHz * frame.weight, 0) /
+    Math.max(0.0001, totalWeight);
+  const pitchValues = pitchFrames.map((frame) => frame.pitchHz);
+  const pitchRangeHz = Math.max(0, Math.max(...pitchValues) - Math.min(...pitchValues));
+
+  return {
+    pitchMeanHz,
+    pitchRangeHz,
+  };
+}
+
 async function decodeBlobToAudioBuffer(audioBlob) {
   const AudioContextConstructor = window.AudioContext || window.webkitAudioContext;
 
@@ -2122,30 +2256,38 @@ function analyzeSliceProfile(samples, sampleRate) {
 }
 
 function chooseCryStyle(userFeatures) {
+  const antiChirpBias =
+    userFeatures.silenceRatio * 0.28 +
+    userFeatures.spectralSpread * 0.16 +
+    (1 - userFeatures.midBandPresence) * 0.12;
   const styleCandidates = [
     {
       name: "squeak",
       baseScore:
-        0.76 +
-        userFeatures.brightness * 0.52 +
-        (1 - userFeatures.duration) * 0.42 +
-        userFeatures.centroid * 0.18,
+        0.64 +
+        userFeatures.brightness * 0.38 +
+        (1 - userFeatures.duration) * 0.28 +
+        userFeatures.centroid * 0.12 -
+        antiChirpBias * 0.32,
     },
     {
       name: "growl",
       baseScore:
-        0.76 +
-        userFeatures.roughness * 0.5 +
-        userFeatures.rms * 0.42 +
-        (1 - userFeatures.brightness) * 0.16,
+        0.82 +
+        userFeatures.roughness * 0.48 +
+        userFeatures.rms * 0.44 +
+        userFeatures.midBandPresence * 0.18 +
+        userFeatures.duration * 0.14 +
+        antiChirpBias * 0.16,
     },
     {
       name: "glitch",
       baseScore:
-        0.76 +
-        userFeatures.zeroCrossing * 0.46 +
-        userFeatures.dynamicRange * 0.42 +
-        userFeatures.brightness * 0.12,
+        0.68 +
+        userFeatures.zeroCrossing * 0.34 +
+        userFeatures.dynamicRange * 0.3 +
+        userFeatures.brightness * 0.08 +
+        userFeatures.spectralFlatness * 0.12,
     },
   ].map((candidate) => {
     const repeatPenalty = getRecentStylePenalty(candidate.name);
@@ -2178,31 +2320,33 @@ function chooseCryPreset(style, userFeatures) {
   };
 
   if (style === "squeak") {
-    addCandidate("chirp-burst", 0.34 + userFeatures.attack * 0.2);
+    addCandidate("chirp-burst", 0.22 + userFeatures.attack * 0.14);
     addCandidate("descending-cry", 0.18 + userFeatures.centroid * 0.12);
     addCandidate("double-call", 0.2 + userFeatures.dynamicRange * 0.12);
-    addCandidate("echo-ping", 0.18 + userFeatures.brightness * 0.16);
-    addCandidate("beast-yelp", 0.1 + userFeatures.rms * 0.08);
-    addCandidate("layered-call", 0.12 + userFeatures.dynamicRange * 0.08);
-    addCandidate("echo-chamber", 0.1 + userFeatures.brightness * 0.08);
+    addCandidate("echo-ping", 0.24 + userFeatures.brightness * 0.16);
+    addCandidate("beast-yelp", 0.12 + userFeatures.rms * 0.08);
+    addCandidate("layered-call", 0.18 + userFeatures.dynamicRange * 0.1);
+    addCandidate("echo-chamber", 0.28 + userFeatures.brightness * 0.1);
+    addCandidate("resonant-bell", 0.22 + userFeatures.spectralSpread * 0.1);
   } else if (style === "growl") {
-    addCandidate("long-growl", 0.34 + userFeatures.rms * 0.18);
+    addCandidate("long-growl", 0.46 + userFeatures.rms * 0.22 + userFeatures.duration * 0.12);
     addCandidate("descending-cry", 0.2 + userFeatures.roughness * 0.1);
     addCandidate("double-call", 0.16 + userFeatures.dynamicRange * 0.08);
-    addCandidate("beast-yelp", 0.22 + userFeatures.attack * 0.12);
-    addCandidate("echo-ping", 0.08 + userFeatures.brightness * 0.06);
-    addCandidate("layered-call", 0.14 + userFeatures.dynamicRange * 0.08);
-    addCandidate("resonant-bell", 0.14 + (1 - userFeatures.attack) * 0.08);
+    addCandidate("beast-yelp", 0.16 + userFeatures.attack * 0.1);
+    addCandidate("echo-ping", 0.16 + userFeatures.brightness * 0.06);
+    addCandidate("layered-call", 0.22 + userFeatures.dynamicRange * 0.1);
+    addCandidate("echo-chamber", 0.3 + userFeatures.duration * 0.12);
+    addCandidate("resonant-bell", 0.34 + (1 - userFeatures.attack) * 0.12);
   } else {
-    addCandidate("broken-glitch", 0.34 + userFeatures.zeroCrossing * 0.18);
-    addCandidate("double-call", 0.14 + userFeatures.dynamicRange * 0.12);
-    addCandidate("echo-ping", 0.16 + userFeatures.brightness * 0.1);
+    addCandidate("broken-glitch", 0.22 + userFeatures.zeroCrossing * 0.14);
+    addCandidate("double-call", 0.16 + userFeatures.dynamicRange * 0.1);
+    addCandidate("echo-ping", 0.22 + userFeatures.brightness * 0.12);
     addCandidate("descending-cry", 0.12 + userFeatures.centroid * 0.08);
-    addCandidate("chirp-burst", 0.12 + userFeatures.attack * 0.06);
+    addCandidate("chirp-burst", 0.08 + userFeatures.attack * 0.04);
     addCandidate("beast-yelp", 0.08 + userFeatures.rms * 0.05);
-    addCandidate("layered-call", 0.16 + userFeatures.dynamicRange * 0.1);
-    addCandidate("echo-chamber", 0.14 + userFeatures.brightness * 0.08);
-    addCandidate("resonant-bell", 0.12 + userFeatures.centroid * 0.06);
+    addCandidate("layered-call", 0.24 + userFeatures.dynamicRange * 0.12);
+    addCandidate("echo-chamber", 0.3 + userFeatures.brightness * 0.08);
+    addCandidate("resonant-bell", 0.24 + userFeatures.spectralSpread * 0.1);
   }
 
   const weightedCandidates = candidates.map((candidate) => ({
@@ -2345,12 +2489,12 @@ function getCryPresetDefinition(presetName) {
     },
     "echo-ping": {
       roleSeparated: false,
-      durationScaleMin: 1.04,
-      durationScaleMax: 1.22,
-      sliceScaleMin: 0.92,
-      sliceScaleMax: 1.16,
-      sliceCountShiftMin: -1,
-      sliceCountShiftMax: 1,
+      durationScaleMin: 1.12,
+      durationScaleMax: 1.34,
+      sliceScaleMin: 1.02,
+      sliceScaleMax: 1.26,
+      sliceCountShiftMin: -2,
+      sliceCountShiftMax: 0,
     },
     "beast-yelp": {
       roleSeparated: true,
@@ -2374,23 +2518,23 @@ function getCryPresetDefinition(presetName) {
     },
     "echo-chamber": {
       roleSeparated: true,
-      durationScaleMin: 1.12,
-      durationScaleMax: 1.34,
+      durationScaleMin: 1.2,
+      durationScaleMax: 1.5,
       phraseCount: 1,
       sliceCountBias: -1,
-      sliceScaleMin: 1.08,
-      sliceScaleMax: 1.42,
+      sliceScaleMin: 1.18,
+      sliceScaleMax: 1.58,
       sliceCountShiftMin: -2,
       sliceCountShiftMax: 0,
     },
     "resonant-bell": {
       roleSeparated: true,
-      durationScaleMin: 1.1,
-      durationScaleMax: 1.3,
+      durationScaleMin: 1.18,
+      durationScaleMax: 1.42,
       phraseCount: 1,
       sliceCountBias: -2,
-      sliceScaleMin: 1.22,
-      sliceScaleMax: 1.64,
+      sliceScaleMin: 1.34,
+      sliceScaleMax: 1.78,
       sliceCountShiftMin: -2,
       sliceCountShiftMax: -1,
     },
@@ -2697,12 +2841,13 @@ function applyPresetRoleToVariant(variant, presetName, sliceRole, style) {
       nextVariant.overlay = {
         playbackScaleMin: 0.74,
         playbackScaleMax: 1.24,
-        gain: 0.34,
-        startOffsetMin: 0.012,
-        startOffsetMax: 0.042,
+        gain: 0.42,
+        startOffsetMin: 0.02,
+        startOffsetMax: 0.06,
         filterMode: "highpass",
       };
-      nextVariant.delayMix = Math.max(nextVariant.delayMix || 0, 0.1);
+      nextVariant.delaySeconds = Math.max(nextVariant.delaySeconds || 0, 0.026);
+      nextVariant.delayMix = Math.max(nextVariant.delayMix || 0, 0.15);
       break;
     case "beast-yelp":
       if (sliceRole === "start") {
@@ -2733,28 +2878,28 @@ function applyPresetRoleToVariant(variant, presetName, sliceRole, style) {
       nextVariant.brightShelfGain = Math.max(nextVariant.brightShelfGain || 0, 3.8);
       break;
     case "echo-chamber":
-      nextVariant.delaySeconds = Math.max(nextVariant.delaySeconds || 0, 0.03);
-      nextVariant.delayMix = Math.max(nextVariant.delayMix || 0, 0.2);
-      nextVariant.repeatPenalty = 0.72;
+      nextVariant.delaySeconds = Math.max(nextVariant.delaySeconds || 0, 0.042);
+      nextVariant.delayMix = Math.max(nextVariant.delayMix || 0, 0.3);
+      nextVariant.repeatPenalty = 0.82;
       if (sliceRole === "start") {
         nextVariant.overlay = {
-          playbackScaleMin: 0.92,
-          playbackScaleMax: 1.06,
-          gain: 0.22,
-          startOffsetMin: 0.04,
-          startOffsetMax: 0.09,
+          playbackScaleMin: 0.88,
+          playbackScaleMax: 1.02,
+          gain: 0.3,
+          startOffsetMin: 0.055,
+          startOffsetMax: 0.11,
           filterMode: chooseRandomItem(["bandpass", "highpass"]),
         };
       } else if (sliceRole === "tail") {
-        nextVariant.playbackScaleMin = 0.72;
-        nextVariant.playbackScaleMax = 0.92;
-        nextVariant.gain *= 0.9;
+        nextVariant.playbackScaleMin = 0.66;
+        nextVariant.playbackScaleMax = 0.88;
+        nextVariant.gain *= 0.94;
       }
       break;
     case "resonant-bell":
-      nextVariant.delaySeconds = Math.max(nextVariant.delaySeconds || 0, 0.024);
-      nextVariant.delayMix = Math.max(nextVariant.delayMix || 0, 0.14);
-      nextVariant.repeatPenalty = 0.64;
+      nextVariant.delaySeconds = Math.max(nextVariant.delaySeconds || 0, 0.032);
+      nextVariant.delayMix = Math.max(nextVariant.delayMix || 0, 0.2);
+      nextVariant.repeatPenalty = 0.76;
       nextVariant.forceReverse = nextVariant.forceReverse || sliceRole === "tail";
       nextVariant.resonator = {
         type: chooseRandomItem(["peaking", "bandpass", "peaking"]),
@@ -2766,17 +2911,17 @@ function applyPresetRoleToVariant(variant, presetName, sliceRole, style) {
               : randomRange(620, 1400),
         q:
           sliceRole === "core"
-            ? randomRange(3.2, 6.2)
-            : randomRange(2.2, 5.2),
+            ? randomRange(4.6, 7.6)
+            : randomRange(3.1, 6.2),
         gain:
           sliceRole === "core"
-            ? randomRange(5.5, 9)
-            : randomRange(3.5, 7.2),
+            ? randomRange(7.2, 10.5)
+            : randomRange(4.2, 8.4),
       };
       if (sliceRole === "tail") {
-        nextVariant.playbackScaleMin = 0.68;
-        nextVariant.playbackScaleMax = 0.86;
-        nextVariant.gain *= 0.88;
+        nextVariant.playbackScaleMin = 0.62;
+        nextVariant.playbackScaleMax = 0.82;
+        nextVariant.gain *= 0.92;
       }
       break;
     default:
@@ -3101,6 +3246,7 @@ function computeUserFeaturesFromAudioBuffer(audioBuffer) {
   const crestFactorRaw = peak / Math.max(0.0001, rmsRaw);
   const temporalDescriptors = computeTemporalDescriptors(monoSamples, sampleRate, peak, rmsRaw);
   const spectralDescriptors = computeSpectralDescriptors(monoSamples, sampleRate);
+  const pitchDescriptors = computePitchDescriptors(monoSamples, sampleRate);
 
   const rawFeatures = {
     duration: roundFeature(normalizeRange(activeDurationSeconds, 0.12, 1.4)),
@@ -3128,6 +3274,8 @@ function computeUserFeaturesFromAudioBuffer(audioBuffer) {
     midBandPresence: roundFeature(
       normalizeRange(spectralDescriptors.midBandPresence, 0.12, 0.82),
     ),
+    pitchMean: roundFeature(normalizeRange(pitchDescriptors.pitchMeanHz, 90, 1400)),
+    pitchRange: roundFeature(normalizeRange(pitchDescriptors.pitchRangeHz, 0, 1200)),
   };
 
   const hasInvalidFeature = Object.values(rawFeatures).some((value) => !isFiniteFeatureValue(value));

@@ -35,6 +35,8 @@ const featureKeys = [
   "crestFactor",
   "spectralSpread",
   "midBandPresence",
+  "pitchMean",
+  "pitchRange",
 ];
 
 function sleep(milliseconds) {
@@ -418,6 +420,93 @@ function computeSpectralDescriptors(samples, sampleRate) {
   };
 }
 
+function estimateFramePitch(frame, sampleRate, minHz = 80, maxHz = 1400) {
+  if (!frame.length) {
+    return 0;
+  }
+
+  let mean = 0;
+  for (let index = 0; index < frame.length; index += 1) {
+    mean += frame[index];
+  }
+  mean /= frame.length;
+
+  const centered = new Float32Array(frame.length);
+  let energy = 0;
+
+  for (let index = 0; index < frame.length; index += 1) {
+    const value = frame[index] - mean;
+    centered[index] = value;
+    energy += value * value;
+  }
+
+  if (energy < 1e-5) {
+    return 0;
+  }
+
+  const minLag = Math.max(2, Math.floor(sampleRate / maxHz));
+  const maxLag = Math.min(frame.length - 2, Math.floor(sampleRate / minHz));
+
+  if (maxLag <= minLag) {
+    return 0;
+  }
+
+  let bestLag = 0;
+  let bestCorrelation = 0;
+
+  for (let lag = minLag; lag <= maxLag; lag += 1) {
+    let sum = 0;
+
+    for (let index = 0; index < frame.length - lag; index += 1) {
+      sum += centered[index] * centered[index + lag];
+    }
+
+    const normalizedCorrelation = sum / energy;
+    if (normalizedCorrelation > bestCorrelation) {
+      bestCorrelation = normalizedCorrelation;
+      bestLag = lag;
+    }
+  }
+
+  if (!bestLag || bestCorrelation < 0.22) {
+    return 0;
+  }
+
+  return sampleRate / bestLag;
+}
+
+function computePitchDescriptors(samples, sampleRate) {
+  const windows = buildAnalysisWindows(samples, sampleRate)
+    .sort((a, b) => b.rms - a.rms)
+    .slice(0, 8);
+
+  const pitchFrames = windows
+    .map((window) => ({
+      pitchHz: estimateFramePitch(window.frame, sampleRate),
+      weight: Math.max(0.0001, window.rms),
+    }))
+    .filter((frame) => frame.pitchHz > 0);
+
+  if (!pitchFrames.length) {
+    return {
+      pitchMeanHz: 0,
+      pitchRangeHz: 0,
+    };
+  }
+
+  const totalWeight = pitchFrames.reduce((sum, frame) => sum + frame.weight, 0);
+  const pitchMeanHz =
+    pitchFrames.reduce((sum, frame) => sum + frame.pitchHz * frame.weight, 0) /
+    Math.max(0.0001, totalWeight);
+  const pitchValues = pitchFrames.map((frame) => frame.pitchHz);
+  const pitchRangeHz = Math.max(0, Math.max(...pitchValues) - Math.min(...pitchValues));
+
+  return {
+    pitchMeanHz,
+    pitchRangeHz,
+  };
+}
+
 function extractRawFeatures(audioBuffer) {
   const sampleRate = audioBuffer.sampleRate;
   const monoSamples = extractActiveSamples(mixToMono(audioBuffer), sampleRate);
@@ -453,6 +542,7 @@ function extractRawFeatures(audioBuffer) {
   const crestFactor = peak / Math.max(0.0001, rms);
   const temporalDescriptors = computeTemporalDescriptors(monoSamples, sampleRate, peak, rms);
   const spectralDescriptors = computeSpectralDescriptors(monoSamples, sampleRate);
+  const pitchDescriptors = computePitchDescriptors(monoSamples, sampleRate);
 
   return {
     duration,
@@ -472,6 +562,8 @@ function extractRawFeatures(audioBuffer) {
     crestFactor,
     spectralSpread: spectralDescriptors.spectralSpread,
     midBandPresence: spectralDescriptors.midBandPresence,
+    pitchMean: pitchDescriptors.pitchMeanHz,
+    pitchRange: pitchDescriptors.pitchRangeHz,
   };
 }
 
@@ -581,7 +673,19 @@ async function main() {
   const existingRawById = new Map(existingRawEntries.map((entry) => [entry.id, entry]));
   const existingSkipped = await readJsonIfExists(SKIPPED_PATH, []);
   const skippedSet = new Set(existingSkipped);
-  const ids = requestedIds.filter((id) => !existingRawById.has(id));
+  const hasCompleteRawEntry = (entry) =>
+    Boolean(entry?.raw) &&
+    featureKeys.every((featureKey) => Number.isFinite(entry.raw[featureKey]));
+
+  requestedIds.forEach((id) => {
+    if (hasCompleteRawEntry(existingRawById.get(id))) {
+      skippedSet.delete(id);
+    }
+  });
+
+  const ids = requestedIds.filter((id) => {
+    return !hasCompleteRawEntry(existingRawById.get(id));
+  });
   let completed = 0;
 
   if (!existingRawEntries.length && existingNormalizedEntries.length) {
@@ -602,6 +706,7 @@ async function main() {
       try {
         const result = await analyzeCry(id);
         existingRawById.set(id, result);
+        skippedSet.delete(id);
         completed += 1;
         console.log(`[${index + 1}/${ids.length}] analyzed #${id}`);
         return result;
