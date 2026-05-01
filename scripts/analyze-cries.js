@@ -3,10 +3,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import decodeAudio from "audio-decode";
 
-const START_ID = 1;
-const END_ID = 649;
+const START_ID = Number(process.env.START_ID || 1);
+const END_ID = Number(process.env.END_ID || 721);
 const CONCURRENCY = 6;
 const OUTPUT_PATH = "data/pokemonCryFeatures.json";
+const RAW_OUTPUT_PATH = "data/pokemonCryFeatures.raw.json";
+const STATS_OUTPUT_PATH = "data/pokemonCryFeatures.stats.json";
 const SKIPPED_PATH = "data/pokemonCryFeatures.skipped.json";
 const CRY_URL_TEMPLATE =
   "https://raw.githubusercontent.com/PokeAPI/cries/main/cries/pokemon/latest/{id}.ogg";
@@ -30,6 +32,9 @@ const featureKeys = [
   "spectralRolloff",
   "spectralFlatness",
   "burstiness",
+  "crestFactor",
+  "spectralSpread",
+  "midBandPresence",
 ];
 
 function sleep(milliseconds) {
@@ -52,6 +57,19 @@ function normalizeRange(value, min, max) {
   }
 
   return clamp01((value - min) / (max - min));
+}
+
+async function readJsonIfExists(targetPath, fallbackValue) {
+  try {
+    const content = await fs.readFile(path.join(projectRoot, targetPath), "utf8");
+    return JSON.parse(content);
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return fallbackValue;
+    }
+
+    throw error;
+  }
 }
 
 function mixToMono(audioBuffer) {
@@ -314,6 +332,8 @@ function computeSpectralDescriptors(samples, sampleRate) {
       brightness: 0,
       spectralRolloff: 0,
       spectralFlatness: 0,
+      spectralSpread: 0,
+      midBandPresence: 0,
     };
   }
 
@@ -322,12 +342,15 @@ function computeSpectralDescriptors(samples, sampleRate) {
   let brightnessAccumulator = 0;
   let rolloffAccumulator = 0;
   let flatnessAccumulator = 0;
+  let spreadAccumulator = 0;
+  let midBandAccumulator = 0;
 
   windows.forEach((window) => {
     const magnitudeSpectrum = computeMagnitudeSpectrum(window.frame, sampleRate);
     let totalMagnitude = 0;
     let weightedFrequency = 0;
     let highBandMagnitude = 0;
+    let midBandMagnitude = 0;
 
     magnitudeSpectrum.forEach(({ frequency, magnitude }) => {
       totalMagnitude += magnitude;
@@ -335,11 +358,21 @@ function computeSpectralDescriptors(samples, sampleRate) {
       if (frequency >= 1800) {
         highBandMagnitude += magnitude;
       }
+      if (frequency >= 350 && frequency <= 2200) {
+        midBandMagnitude += magnitude;
+      }
     });
 
     if (!totalMagnitude) {
       return;
     }
+
+    const centroidFrequency = weightedFrequency / totalMagnitude;
+    let spreadWeightedSum = 0;
+
+    magnitudeSpectrum.forEach(({ frequency, magnitude }) => {
+      spreadWeightedSum += ((frequency - centroidFrequency) ** 2) * magnitude;
+    });
 
     const rolloffTarget = totalMagnitude * 0.85;
     let cumulativeMagnitude = 0;
@@ -356,10 +389,12 @@ function computeSpectralDescriptors(samples, sampleRate) {
 
     const weight = Math.max(0.0001, window.rms);
     totalWeight += weight;
-    centroidAccumulator += (weightedFrequency / totalMagnitude) * weight;
+    centroidAccumulator += centroidFrequency * weight;
     brightnessAccumulator += (highBandMagnitude / totalMagnitude) * weight;
+    midBandAccumulator += (midBandMagnitude / totalMagnitude) * weight;
     rolloffAccumulator += clamp01(rolloffFrequency / Math.max(1, sampleRate / 2)) * weight;
     flatnessAccumulator += computeSpectrumFlatness(magnitudeSpectrum) * weight;
+    spreadAccumulator += Math.sqrt(spreadWeightedSum / totalMagnitude) * weight;
   });
 
   if (!totalWeight) {
@@ -368,6 +403,8 @@ function computeSpectralDescriptors(samples, sampleRate) {
       brightness: 0,
       spectralRolloff: 0,
       spectralFlatness: 0,
+      spectralSpread: 0,
+      midBandPresence: 0,
     };
   }
 
@@ -376,6 +413,8 @@ function computeSpectralDescriptors(samples, sampleRate) {
     brightness: brightnessAccumulator / totalWeight,
     spectralRolloff: rolloffAccumulator / totalWeight,
     spectralFlatness: flatnessAccumulator / totalWeight,
+    spectralSpread: spreadAccumulator / totalWeight,
+    midBandPresence: midBandAccumulator / totalWeight,
   };
 }
 
@@ -411,6 +450,7 @@ function extractRawFeatures(audioBuffer) {
   const attack = 1 - computeAttackPosition(monoSamples, peak);
   const roughness = roughnessAccumulator / Math.max(1, monoSamples.length - 1);
   const zeroCrossing = zeroCrossings / Math.max(1, monoSamples.length - 1);
+  const crestFactor = peak / Math.max(0.0001, rms);
   const temporalDescriptors = computeTemporalDescriptors(monoSamples, sampleRate, peak, rms);
   const spectralDescriptors = computeSpectralDescriptors(monoSamples, sampleRate);
 
@@ -429,6 +469,9 @@ function extractRawFeatures(audioBuffer) {
     spectralRolloff: spectralDescriptors.spectralRolloff,
     spectralFlatness: spectralDescriptors.spectralFlatness,
     burstiness: temporalDescriptors.burstiness,
+    crestFactor,
+    spectralSpread: spectralDescriptors.spectralSpread,
+    midBandPresence: spectralDescriptors.midBandPresence,
   };
 }
 
@@ -529,35 +572,71 @@ async function main() {
     throw new Error("This script requires Node.js 18 or newer with global fetch support.");
   }
 
-  const ids = Array.from({ length: END_ID - START_ID + 1 }, (_, index) => START_ID + index);
-  const rawEntries = [];
-  const skipped = [];
+  const requestedIds = Array.from(
+    { length: END_ID - START_ID + 1 },
+    (_, index) => START_ID + index,
+  );
+  const existingRawEntries = await readJsonIfExists(RAW_OUTPUT_PATH, []);
+  const existingNormalizedEntries = await readJsonIfExists(OUTPUT_PATH, []);
+  const existingRawById = new Map(existingRawEntries.map((entry) => [entry.id, entry]));
+  const existingSkipped = await readJsonIfExists(SKIPPED_PATH, []);
+  const skippedSet = new Set(existingSkipped);
+  const ids = requestedIds.filter((id) => !existingRawById.has(id));
   let completed = 0;
 
-  console.log(`Analyzing Pokemon cries ${START_ID}..${END_ID} with concurrency ${CONCURRENCY}`);
-
-  await runWithConcurrency(ids, CONCURRENCY, async (id, index) => {
-    try {
-      const result = await analyzeCry(id);
-      rawEntries.push(result);
-      completed += 1;
-      console.log(`[${index + 1}/${ids.length}] analyzed #${id}`);
-      return result;
-    } catch (error) {
-      skipped.push(id);
-      completed += 1;
-      console.warn(`[${index + 1}/${ids.length}] skipped #${id}: ${error.message}`);
-      return null;
-    } finally {
-      if (completed === ids.length || completed % 25 === 0) {
-        console.log(`Progress: ${completed}/${ids.length} processed, skipped ${skipped.length}`);
-      }
+  if (!existingRawEntries.length && existingNormalizedEntries.length) {
+    const isFullBootstrapRange = START_ID === 1 && END_ID >= 721;
+    if (!isFullBootstrapRange) {
+      throw new Error(
+        "raw-cache-bootstrap-required: run START_ID=1 END_ID=721 node scripts/analyze-cries.js once before incremental appends.",
+      );
     }
-  });
+  }
 
-  rawEntries.sort((a, b) => a.id - b.id);
+  console.log(
+    `Analyzing Pokemon cries ${START_ID}..${END_ID} with concurrency ${CONCURRENCY} (${ids.length} missing ids)`,
+  );
+
+  if (ids.length) {
+    await runWithConcurrency(ids, CONCURRENCY, async (id, index) => {
+      try {
+        const result = await analyzeCry(id);
+        existingRawById.set(id, result);
+        completed += 1;
+        console.log(`[${index + 1}/${ids.length}] analyzed #${id}`);
+        return result;
+      } catch (error) {
+        skippedSet.add(id);
+        completed += 1;
+        console.warn(`[${index + 1}/${ids.length}] skipped #${id}: ${error.message}`);
+        return null;
+      } finally {
+        if (completed === ids.length || completed % 25 === 0) {
+          console.log(
+            `Progress: ${completed}/${ids.length} processed, skipped ${skippedSet.size}`,
+          );
+        }
+      }
+    });
+  } else {
+    console.log("No missing cry ids detected. Reusing existing raw cache.");
+  }
+
+  const rawEntries = [...existingRawById.values()]
+    .filter((entry) => entry.id >= START_ID && entry.id <= END_ID)
+    .sort((a, b) => a.id - b.id);
   const normalizationStats = computeNormalizationStats(rawEntries);
   const normalizedEntries = normalizeEntries(rawEntries, normalizationStats);
+
+  await fs.writeFile(
+    path.join(projectRoot, RAW_OUTPUT_PATH),
+    `${JSON.stringify(
+      [...existingRawById.values()].sort((a, b) => a.id - b.id),
+      null,
+      2,
+    )}\n`,
+    "utf8",
+  );
 
   await fs.writeFile(
     path.join(projectRoot, OUTPUT_PATH),
@@ -565,14 +644,21 @@ async function main() {
     "utf8",
   );
   await fs.writeFile(
+    path.join(projectRoot, STATS_OUTPUT_PATH),
+    `${JSON.stringify(normalizationStats, null, 2)}\n`,
+    "utf8",
+  );
+  await fs.writeFile(
     path.join(projectRoot, SKIPPED_PATH),
-    `${JSON.stringify(skipped, null, 2)}\n`,
+    `${JSON.stringify([...skippedSet].sort((a, b) => a - b), null, 2)}\n`,
     "utf8",
   );
 
   console.log("");
   console.log(`Saved ${normalizedEntries.length} cry feature rows to ${OUTPUT_PATH}`);
-  console.log(`Saved ${skipped.length} skipped ids to ${SKIPPED_PATH}`);
+  console.log(`Saved ${rawEntries.length} raw cry feature rows to ${RAW_OUTPUT_PATH}`);
+  console.log(`Saved normalization stats to ${STATS_OUTPUT_PATH}`);
+  console.log(`Saved ${skippedSet.size} skipped ids to ${SKIPPED_PATH}`);
 }
 
 main().catch((error) => {

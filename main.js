@@ -52,7 +52,7 @@ const analyzingSteps = [
   "이수재에게 보내는 중...",
   "이수재의 응답을 기다리는 중...",
   "타입 에너지 감지 중...",
-  "관동부터 하나지방의 울음소리 데이터와 비교 중...",
+  "관동부터 칼로스지방의 울음소리 데이터와 비교 중...",
 ];
 
 const similarityWeights = {
@@ -70,6 +70,9 @@ const similarityWeights = {
   spectralRolloff: 1.15,
   spectralFlatness: 0.95,
   burstiness: 0.85,
+  crestFactor: 0.9,
+  spectralSpread: 1.0,
+  midBandPresence: 0.82,
 };
 
 const fallbackTypeNames = {
@@ -151,8 +154,10 @@ const appState = {
   debugStats: {
     analysesRun: 0,
     styleCounts: {},
+    presetCounts: {},
     topMatchCounts: {},
     finalTypeCounts: {},
+    eggGroupCounts: {},
     recentRuns: [],
     lastConversion: null,
     lastMatchSelection: null,
@@ -456,6 +461,11 @@ function getRecentRunSummary(topMatches, finalTypes) {
     style: appState.debugStats.lastConversion?.style || null,
     topMatches: matchNames,
     generations,
+    eggGroups: (topMatches || [])
+      .slice(0, 2)
+      .map((match) => (match?.eggGroups || []).slice(0, 2))
+      .flat()
+      .filter(Boolean),
     finalTypes: (finalTypes || []).map((typeName) => typeToKo(typeName)),
   };
 }
@@ -465,10 +475,15 @@ function recordDebugAnalysisStats(topMatches, finalTypes) {
   debugStats.analysesRun += 1;
 
   const style = debugStats.lastConversion?.style;
+  const preset = debugStats.lastConversion?.preset;
   incrementDebugBucket(debugStats.styleCounts, style);
+  incrementDebugBucket(debugStats.presetCounts, preset);
 
   (topMatches || []).slice(0, 2).forEach((match) => {
     incrementDebugBucket(debugStats.topMatchCounts, match?.nameKo || match?.name);
+    (match?.eggGroups || []).slice(0, 2).forEach((eggGroupName) => {
+      incrementDebugBucket(debugStats.eggGroupCounts, eggGroupName);
+    });
   });
 
   incrementDebugBucket(debugStats.finalTypeCounts, (finalTypes || []).join("+"));
@@ -498,6 +513,31 @@ function getGenerationDiversityBoost(generation) {
   }, 0);
 
   return Math.max(0.76, 1 - recentGenerationHits * 0.08);
+}
+
+function getRecentStylePenalty(styleName) {
+  const styleCounts = appState.debugStats.styleCounts || {};
+  const seenCount = styleCounts[styleName] || 0;
+  return Math.max(0.72, 1 / (1 + seenCount * 0.14));
+}
+
+function getRecentPresetPenalty(presetName) {
+  const presetCounts = appState.debugStats.presetCounts || {};
+  const seenCount = presetCounts[presetName] || 0;
+  return Math.max(0.7, 1 / (1 + seenCount * 0.12));
+}
+
+function getEggGroupDiversityBoost(eggGroups) {
+  const groupNames = (eggGroups || []).filter(Boolean);
+  if (!groupNames.length) {
+    return 1;
+  }
+
+  const eggGroupCounts = appState.debugStats.eggGroupCounts || {};
+  const totalHits = groupNames.reduce((sum, groupName) => sum + (eggGroupCounts[groupName] || 0), 0);
+  const averageHits = totalHits / groupNames.length;
+
+  return Math.max(0.8, 1 - averageHits * 0.06);
 }
 
 function blendFeatureSets(primaryFeatures, secondaryFeatures, primaryWeight = 0.72) {
@@ -1243,6 +1283,7 @@ function buildSelectionCandidatePool(matches, poolSize = 12) {
     const repeatPenalty = getMatchRepeatPenalty(match.nameKo || match.name);
     const typePenalty = getTypeRepeatPenalty(match.typeSource);
     const generationPenalty = getGenerationDiversityBoost(match.generation);
+    const eggGroupPenalty = getEggGroupDiversityBoost(match.eggGroups);
     const slotBonus = Math.max(0.82, 1 - index * 0.035);
     const jitter = randomRange(0.94, 1.08);
 
@@ -1252,8 +1293,15 @@ function buildSelectionCandidatePool(matches, poolSize = 12) {
       repeatPenalty: Number(repeatPenalty.toFixed(3)),
       typePenalty: Number(typePenalty.toFixed(3)),
       generationPenalty: Number(generationPenalty.toFixed(3)),
+      eggGroupPenalty: Number(eggGroupPenalty.toFixed(3)),
       selectionScore:
-        proximityScore * repeatPenalty * typePenalty * generationPenalty * slotBonus * jitter,
+        proximityScore *
+        repeatPenalty *
+        typePenalty *
+        generationPenalty *
+        eggGroupPenalty *
+        slotBonus *
+        jitter,
     };
   });
 }
@@ -1312,6 +1360,11 @@ function selectDiverseTopMatches(matches) {
       pairBonus *= 1.04;
     }
 
+    const firstEggGroups = new Set((firstMatch.eggGroups || []).filter(Boolean));
+    const candidateEggGroups = (candidate.eggGroups || []).filter(Boolean);
+    const sharesEggGroup = candidateEggGroups.some((groupName) => firstEggGroups.has(groupName));
+    pairBonus *= sharesEggGroup ? 0.97 : 1.05;
+
     return {
       ...candidate,
       selectionScore: candidate.selectionScore * pairBonus,
@@ -1330,6 +1383,8 @@ function selectDiverseTopMatches(matches) {
       similarity: match.similarity,
       distance: Number(match.distance.toFixed(4)),
       typeSource: match.typeSource,
+      eggGroups: match.eggGroups || [],
+      eggGroupSource: match.eggGroupSource || null,
     })),
     candidatePool: candidatePool.slice(0, 10).map((candidate) => ({
       id: candidate.id,
@@ -1338,9 +1393,12 @@ function selectDiverseTopMatches(matches) {
       distance: Number(candidate.distance.toFixed(4)),
       typeSource: candidate.typeSource,
       generation: candidate.generation,
+      eggGroups: candidate.eggGroups || [],
+      eggGroupSource: candidate.eggGroupSource || null,
       repeatPenalty: candidate.repeatPenalty,
       typePenalty: candidate.typePenalty,
       generationPenalty: candidate.generationPenalty,
+      eggGroupPenalty: candidate.eggGroupPenalty,
       selectionScore: Number(candidate.selectionScore.toFixed(4)),
     })),
   };
@@ -1397,6 +1455,8 @@ async function calculateTopMatches(userFeatures) {
         generation: pokemonMeta.generation,
         cry: pokemonMeta.cry,
         types: pokemonMeta.types,
+        eggGroups: pokemonMeta.eggGroups || [],
+        eggGroupSource: pokemonMeta.eggGroupSource || null,
         typeSource: pokemonMeta.types[0],
         distance: computeMatchDistance(
           userFeatures,
@@ -1835,6 +1895,8 @@ function computeSpectralDescriptors(samples, sampleRate) {
       brightness: 0,
       spectralRolloff: 0,
       spectralFlatness: 0,
+      spectralSpreadHz: 0,
+      midBandPresence: 0,
     };
   }
 
@@ -1843,12 +1905,15 @@ function computeSpectralDescriptors(samples, sampleRate) {
   let brightnessAccumulator = 0;
   let rolloffAccumulator = 0;
   let flatnessAccumulator = 0;
+  let spreadAccumulator = 0;
+  let midBandAccumulator = 0;
 
   windows.forEach((window) => {
     const spectrum = computeMagnitudeSpectrum(window.frame, sampleRate);
     let totalMagnitude = 0;
     let weightedFrequency = 0;
     let highBandMagnitude = 0;
+    let midBandMagnitude = 0;
 
     spectrum.forEach(({ frequency, magnitude }) => {
       totalMagnitude += magnitude;
@@ -1856,11 +1921,21 @@ function computeSpectralDescriptors(samples, sampleRate) {
       if (frequency >= 1800) {
         highBandMagnitude += magnitude;
       }
+      if (frequency >= 350 && frequency <= 2200) {
+        midBandMagnitude += magnitude;
+      }
     });
 
     if (!totalMagnitude) {
       return;
     }
+
+    const centroidFrequency = weightedFrequency / totalMagnitude;
+    let spreadWeightedSum = 0;
+
+    spectrum.forEach(({ frequency, magnitude }) => {
+      spreadWeightedSum += ((frequency - centroidFrequency) ** 2) * magnitude;
+    });
 
     const rolloffTarget = totalMagnitude * 0.85;
     let cumulativeMagnitude = 0;
@@ -1877,10 +1952,12 @@ function computeSpectralDescriptors(samples, sampleRate) {
 
     const weight = Math.max(0.0001, window.rms);
     totalWeight += weight;
-    centroidAccumulator += (weightedFrequency / totalMagnitude) * weight;
+    centroidAccumulator += centroidFrequency * weight;
     brightnessAccumulator += (highBandMagnitude / totalMagnitude) * weight;
+    midBandAccumulator += (midBandMagnitude / totalMagnitude) * weight;
     rolloffAccumulator += clamp01(rolloffFrequency / Math.max(1, sampleRate / 2)) * weight;
     flatnessAccumulator += computeSpectrumFlatness(spectrum) * weight;
+    spreadAccumulator += Math.sqrt(spreadWeightedSum / totalMagnitude) * weight;
   });
 
   if (!totalWeight) {
@@ -1889,6 +1966,8 @@ function computeSpectralDescriptors(samples, sampleRate) {
       brightness: 0,
       spectralRolloff: 0,
       spectralFlatness: 0,
+      spectralSpreadHz: 0,
+      midBandPresence: 0,
     };
   }
 
@@ -1897,6 +1976,8 @@ function computeSpectralDescriptors(samples, sampleRate) {
     brightness: brightnessAccumulator / totalWeight,
     spectralRolloff: rolloffAccumulator / totalWeight,
     spectralFlatness: flatnessAccumulator / totalWeight,
+    spectralSpreadHz: spreadAccumulator / totalWeight,
+    midBandPresence: midBandAccumulator / totalWeight,
   };
 }
 
@@ -2041,28 +2122,109 @@ function analyzeSliceProfile(samples, sampleRate) {
 }
 
 function chooseCryStyle(userFeatures) {
-  const squeakScore =
-    userFeatures.brightness * 1.2 +
-    (1 - userFeatures.duration) * 1.05 +
-    userFeatures.centroid * 0.45;
-  const growlScore =
-    userFeatures.roughness * 1.15 +
-    userFeatures.rms * 1.05 +
-    (1 - userFeatures.brightness) * 0.35;
-  const glitchScore =
-    userFeatures.zeroCrossing * 1.1 +
-    userFeatures.dynamicRange * 1.05 +
-    userFeatures.brightness * 0.25;
+  const styleCandidates = [
+    {
+      name: "squeak",
+      baseScore:
+        0.76 +
+        userFeatures.brightness * 0.52 +
+        (1 - userFeatures.duration) * 0.42 +
+        userFeatures.centroid * 0.18,
+    },
+    {
+      name: "growl",
+      baseScore:
+        0.76 +
+        userFeatures.roughness * 0.5 +
+        userFeatures.rms * 0.42 +
+        (1 - userFeatures.brightness) * 0.16,
+    },
+    {
+      name: "glitch",
+      baseScore:
+        0.76 +
+        userFeatures.zeroCrossing * 0.46 +
+        userFeatures.dynamicRange * 0.42 +
+        userFeatures.brightness * 0.12,
+    },
+  ].map((candidate) => {
+    const repeatPenalty = getRecentStylePenalty(candidate.name);
+    const jitter = randomRange(0.78, 1.32);
+    return {
+      ...candidate,
+      selectionScore: candidate.baseScore * repeatPenalty * jitter,
+    };
+  });
 
-  if (squeakScore >= growlScore && squeakScore >= glitchScore) {
-    return "squeak";
+  const totalWeight = styleCandidates.reduce((sum, candidate) => sum + candidate.selectionScore, 0);
+  let cursor = Math.random() * totalWeight;
+
+  for (const candidate of styleCandidates) {
+    cursor -= candidate.selectionScore;
+    if (cursor <= 0) {
+      return candidate.name;
+    }
   }
 
-  if (growlScore >= glitchScore) {
-    return "growl";
+  return styleCandidates[0]?.name || "glitch";
+}
+
+function chooseCryPreset(style, userFeatures) {
+  const candidates = [];
+  const addCandidate = (name, weight) => {
+    if (weight > 0) {
+      candidates.push({ name, weight });
+    }
+  };
+
+  if (style === "squeak") {
+    addCandidate("chirp-burst", 0.34 + userFeatures.attack * 0.2);
+    addCandidate("descending-cry", 0.18 + userFeatures.centroid * 0.12);
+    addCandidate("double-call", 0.2 + userFeatures.dynamicRange * 0.12);
+    addCandidate("echo-ping", 0.18 + userFeatures.brightness * 0.16);
+    addCandidate("beast-yelp", 0.1 + userFeatures.rms * 0.08);
+    addCandidate("layered-call", 0.12 + userFeatures.dynamicRange * 0.08);
+    addCandidate("echo-chamber", 0.1 + userFeatures.brightness * 0.08);
+  } else if (style === "growl") {
+    addCandidate("long-growl", 0.34 + userFeatures.rms * 0.18);
+    addCandidate("descending-cry", 0.2 + userFeatures.roughness * 0.1);
+    addCandidate("double-call", 0.16 + userFeatures.dynamicRange * 0.08);
+    addCandidate("beast-yelp", 0.22 + userFeatures.attack * 0.12);
+    addCandidate("echo-ping", 0.08 + userFeatures.brightness * 0.06);
+    addCandidate("layered-call", 0.14 + userFeatures.dynamicRange * 0.08);
+    addCandidate("resonant-bell", 0.14 + (1 - userFeatures.attack) * 0.08);
+  } else {
+    addCandidate("broken-glitch", 0.34 + userFeatures.zeroCrossing * 0.18);
+    addCandidate("double-call", 0.14 + userFeatures.dynamicRange * 0.12);
+    addCandidate("echo-ping", 0.16 + userFeatures.brightness * 0.1);
+    addCandidate("descending-cry", 0.12 + userFeatures.centroid * 0.08);
+    addCandidate("chirp-burst", 0.12 + userFeatures.attack * 0.06);
+    addCandidate("beast-yelp", 0.08 + userFeatures.rms * 0.05);
+    addCandidate("layered-call", 0.16 + userFeatures.dynamicRange * 0.1);
+    addCandidate("echo-chamber", 0.14 + userFeatures.brightness * 0.08);
+    addCandidate("resonant-bell", 0.12 + userFeatures.centroid * 0.06);
   }
 
-  return "glitch";
+  const weightedCandidates = candidates.map((candidate) => ({
+    ...candidate,
+    selectionWeight:
+      candidate.weight * getRecentPresetPenalty(candidate.name) * randomRange(0.82, 1.26),
+  }));
+
+  const totalWeight = weightedCandidates.reduce(
+    (sum, candidate) => sum + candidate.selectionWeight,
+    0,
+  );
+  let cursor = Math.random() * totalWeight;
+
+  for (const candidate of weightedCandidates) {
+    cursor -= candidate.selectionWeight;
+    if (cursor <= 0) {
+      return candidate.name;
+    }
+  }
+
+  return weightedCandidates[0]?.name || "chirp-burst";
 }
 
 function getCryStyleConfig(style) {
@@ -2127,6 +2289,162 @@ function getCryStyleConfig(style) {
   };
 
   return configs[style];
+}
+
+function getCryPresetDefinition(presetName) {
+  const presets = {
+    "chirp-burst": {
+      roleSeparated: false,
+      durationScaleMin: 0.92,
+      durationScaleMax: 1.08,
+      sliceScaleMin: 0.82,
+      sliceScaleMax: 1.08,
+      sliceCountShiftMin: 0,
+      sliceCountShiftMax: 2,
+    },
+    "descending-cry": {
+      roleSeparated: true,
+      durationScaleMin: 1.02,
+      durationScaleMax: 1.2,
+      phraseCount: 1,
+      sliceScaleMin: 0.95,
+      sliceScaleMax: 1.18,
+      sliceCountShiftMin: -1,
+      sliceCountShiftMax: 1,
+    },
+    "double-call": {
+      roleSeparated: true,
+      durationScaleMin: 1.08,
+      durationScaleMax: 1.28,
+      phraseCount: 2,
+      phraseGapMin: 0.09,
+      phraseGapMax: 0.18,
+      sliceScaleMin: 0.88,
+      sliceScaleMax: 1.08,
+      sliceCountShiftMin: 0,
+      sliceCountShiftMax: 2,
+    },
+    "long-growl": {
+      roleSeparated: true,
+      durationScaleMin: 1.22,
+      durationScaleMax: 1.44,
+      phraseCount: 1,
+      sliceScaleMin: 1.18,
+      sliceScaleMax: 1.52,
+      sliceCountShiftMin: -2,
+      sliceCountShiftMax: 0,
+    },
+    "broken-glitch": {
+      roleSeparated: false,
+      durationScaleMin: 0.96,
+      durationScaleMax: 1.14,
+      sliceScaleMin: 0.72,
+      sliceScaleMax: 1.02,
+      sliceCountShiftMin: 1,
+      sliceCountShiftMax: 3,
+    },
+    "echo-ping": {
+      roleSeparated: false,
+      durationScaleMin: 1.04,
+      durationScaleMax: 1.22,
+      sliceScaleMin: 0.92,
+      sliceScaleMax: 1.16,
+      sliceCountShiftMin: -1,
+      sliceCountShiftMax: 1,
+    },
+    "beast-yelp": {
+      roleSeparated: true,
+      durationScaleMin: 0.98,
+      durationScaleMax: 1.12,
+      phraseCount: 1,
+      sliceScaleMin: 0.96,
+      sliceScaleMax: 1.24,
+      sliceCountShiftMin: -1,
+      sliceCountShiftMax: 1,
+    },
+    "layered-call": {
+      roleSeparated: false,
+      durationScaleMin: 1.05,
+      durationScaleMax: 1.24,
+      sliceCountBias: 1,
+      sliceScaleMin: 0.86,
+      sliceScaleMax: 1.12,
+      sliceCountShiftMin: 0,
+      sliceCountShiftMax: 2,
+    },
+    "echo-chamber": {
+      roleSeparated: true,
+      durationScaleMin: 1.12,
+      durationScaleMax: 1.34,
+      phraseCount: 1,
+      sliceCountBias: -1,
+      sliceScaleMin: 1.08,
+      sliceScaleMax: 1.42,
+      sliceCountShiftMin: -2,
+      sliceCountShiftMax: 0,
+    },
+    "resonant-bell": {
+      roleSeparated: true,
+      durationScaleMin: 1.1,
+      durationScaleMax: 1.3,
+      phraseCount: 1,
+      sliceCountBias: -2,
+      sliceScaleMin: 1.22,
+      sliceScaleMax: 1.64,
+      sliceCountShiftMin: -2,
+      sliceCountShiftMax: -1,
+    },
+  };
+
+  return presets[presetName] || presets["chirp-burst"];
+}
+
+function getSliceRoleForPreset(presetName, sliceIndex, sliceCountTarget) {
+  const normalizedIndex = sliceCountTarget <= 1 ? 1 : sliceIndex / Math.max(1, sliceCountTarget - 1);
+
+  if (presetName === "double-call") {
+    if (normalizedIndex < 0.18) {
+      return "start";
+    }
+    if (normalizedIndex < 0.42) {
+      return "core";
+    }
+    if (normalizedIndex < 0.62) {
+      return "bridge";
+    }
+    if (normalizedIndex < 0.84) {
+      return "second-call";
+    }
+    return "tail";
+  }
+
+  if (normalizedIndex < 0.22) {
+    return "start";
+  }
+
+  if (normalizedIndex < 0.74) {
+    return "core";
+  }
+
+  return "tail";
+}
+
+function resolvePresetSliceShape(config, presetDefinition) {
+  const sliceScale = randomRange(
+    presetDefinition.sliceScaleMin || 1,
+    presetDefinition.sliceScaleMax || 1,
+  );
+  const countShift = randomInt(
+    presetDefinition.sliceCountShiftMin || 0,
+    presetDefinition.sliceCountShiftMax || 0,
+  );
+
+  return {
+    sliceMin: Math.max(0.04, config.sliceMin * sliceScale),
+    sliceMax: Math.max(config.sliceMin * 1.02, config.sliceMax * sliceScale),
+    countShift,
+    sliceScale,
+  };
 }
 
 function buildSliceVariant(style, sliceProfile, userFeatures, config) {
@@ -2217,7 +2535,7 @@ function buildSliceVariant(style, sliceProfile, userFeatures, config) {
   };
 }
 
-function chooseSliceModule(style, sliceProfile, userFeatures, sliceIndex) {
+function chooseSliceModule(style, sliceProfile, userFeatures, sliceIndex, presetName, sliceRole) {
   const candidates = [];
   const addCandidate = (name, weight) => {
     if (weight > 0) {
@@ -2249,6 +2567,54 @@ function chooseSliceModule(style, sliceProfile, userFeatures, sliceIndex) {
     addCandidate("stutter", 0.24);
   }
 
+  if (presetName === "descending-cry") {
+    addCandidate("drop", sliceRole === "tail" ? 0.34 : 0.16);
+    addCandidate("stretch", sliceRole === "core" ? 0.22 : 0.08);
+  }
+
+  if (presetName === "double-call") {
+    addCandidate("stutter", sliceRole === "second-call" ? 0.28 : 0.1);
+    addCandidate("chirp", sliceRole === "start" ? 0.24 : 0.08);
+  }
+
+  if (presetName === "long-growl") {
+    addCandidate("stretch", 0.3);
+    addCandidate("drop", sliceRole === "tail" ? 0.26 : 0.18);
+  }
+
+  if (presetName === "broken-glitch") {
+    addCandidate("reverse-tail", 0.28);
+    addCandidate("layer", 0.22);
+  }
+
+  if (presetName === "echo-ping") {
+    addCandidate("layer", 0.32);
+    addCandidate("spark", 0.18);
+  }
+
+  if (presetName === "beast-yelp") {
+    addCandidate("drop", sliceRole === "core" ? 0.24 : 0.1);
+    addCandidate("plain", sliceRole === "start" ? 0.18 : 0);
+  }
+
+  if (presetName === "layered-call") {
+    addCandidate("layer", 0.34);
+    addCandidate("spark", 0.18);
+    addCandidate("stutter", 0.1);
+  }
+
+  if (presetName === "echo-chamber") {
+    addCandidate("layer", 0.24);
+    addCandidate("stretch", sliceRole === "tail" ? 0.24 : 0.14);
+    addCandidate("plain", 0.16);
+  }
+
+  if (presetName === "resonant-bell") {
+    addCandidate("stretch", 0.28);
+    addCandidate("drop", sliceRole === "tail" ? 0.18 : 0.1);
+    addCandidate("plain", 0.2);
+  }
+
   if (sliceIndex % 4 === 3) {
     addCandidate("drop", 0.08);
   }
@@ -2264,6 +2630,160 @@ function chooseSliceModule(style, sliceProfile, userFeatures, sliceIndex) {
   }
 
   return "plain";
+}
+
+function applyPresetRoleToVariant(variant, presetName, sliceRole, style) {
+  const nextVariant = {
+    ...variant,
+  };
+
+  switch (presetName) {
+    case "descending-cry":
+      if (sliceRole === "start") {
+        nextVariant.playbackScaleMin = 1.08;
+        nextVariant.playbackScaleMax = 1.26;
+        nextVariant.filterMode = "highpass";
+        nextVariant.filterFrequencyMin = Math.max(nextVariant.filterFrequencyMin, 1800);
+        nextVariant.filterFrequencyMax = Math.max(nextVariant.filterFrequencyMax, 2600);
+      } else if (sliceRole === "core") {
+        nextVariant.playbackScaleMin = 0.88;
+        nextVariant.playbackScaleMax = 1.02;
+      } else if (sliceRole === "tail") {
+        nextVariant.playbackScaleMin = 0.68;
+        nextVariant.playbackScaleMax = 0.86;
+        nextVariant.delayMix = Math.max(nextVariant.delayMix || 0, 0.12);
+        nextVariant.repeatPenalty = 0.72;
+      }
+      break;
+    case "double-call":
+      if (sliceRole === "start") {
+        nextVariant.playbackScaleMin = 1.02;
+        nextVariant.playbackScaleMax = 1.18;
+      } else if (sliceRole === "bridge") {
+        nextVariant.playbackScaleMin = 0.78;
+        nextVariant.playbackScaleMax = 0.94;
+        nextVariant.delayMix = Math.max(nextVariant.delayMix || 0, 0.1);
+      } else if (sliceRole === "second-call") {
+        nextVariant.playbackScaleMin = 1.08;
+        nextVariant.playbackScaleMax = 1.24;
+        nextVariant.forceRepeat = true;
+        nextVariant.repeatCopies = Math.max(nextVariant.repeatCopies || 1, 1);
+      } else if (sliceRole === "tail") {
+        nextVariant.gain *= 0.88;
+        nextVariant.repeatPenalty = 0.7;
+      }
+      break;
+    case "long-growl":
+      if (sliceRole === "start") {
+        nextVariant.playbackScaleMin = 0.74;
+        nextVariant.playbackScaleMax = 0.92;
+      } else if (sliceRole === "core") {
+        nextVariant.playbackScaleMin = 0.62;
+        nextVariant.playbackScaleMax = 0.84;
+        nextVariant.delayMix = Math.max(nextVariant.delayMix || 0, 0.13);
+        nextVariant.gain *= 1.05;
+      } else if (sliceRole === "tail") {
+        nextVariant.playbackScaleMin = 0.58;
+        nextVariant.playbackScaleMax = 0.8;
+        nextVariant.repeatPenalty = 0.58;
+      }
+      break;
+    case "broken-glitch":
+      nextVariant.forceReverse =
+        nextVariant.forceReverse || sliceRole === "tail" || Math.random() < 0.22;
+      nextVariant.repeatPenalty = 0.86;
+      break;
+    case "echo-ping":
+      nextVariant.overlay = {
+        playbackScaleMin: 0.74,
+        playbackScaleMax: 1.24,
+        gain: 0.34,
+        startOffsetMin: 0.012,
+        startOffsetMax: 0.042,
+        filterMode: "highpass",
+      };
+      nextVariant.delayMix = Math.max(nextVariant.delayMix || 0, 0.1);
+      break;
+    case "beast-yelp":
+      if (sliceRole === "start") {
+        nextVariant.envelope = {
+          attackSeconds: 0.002,
+          decaySeconds: 0.024,
+          releaseSeconds: 0.03,
+          sustainLevel: 0.28,
+        };
+      } else if (sliceRole === "core") {
+        nextVariant.playbackScaleMin = style === "growl" ? 0.66 : 0.78;
+        nextVariant.playbackScaleMax = style === "growl" ? 0.88 : 1;
+        nextVariant.gain *= 1.06;
+      } else if (sliceRole === "tail") {
+        nextVariant.gain *= 0.84;
+      }
+      break;
+    case "layered-call":
+      nextVariant.overlay = {
+        playbackScaleMin: sliceRole === "free" ? 0.78 : 0.74,
+        playbackScaleMax: sliceRole === "free" ? 1.32 : 1.26,
+        gain: sliceRole === "free" ? 0.4 : 0.46,
+        startOffsetMin: 0.008,
+        startOffsetMax: 0.048,
+        filterMode: chooseRandomItem(["highpass", "bandpass", "bandpass"]),
+      };
+      nextVariant.delayMix = Math.max(nextVariant.delayMix || 0, 0.11);
+      nextVariant.brightShelfGain = Math.max(nextVariant.brightShelfGain || 0, 3.8);
+      break;
+    case "echo-chamber":
+      nextVariant.delaySeconds = Math.max(nextVariant.delaySeconds || 0, 0.03);
+      nextVariant.delayMix = Math.max(nextVariant.delayMix || 0, 0.2);
+      nextVariant.repeatPenalty = 0.72;
+      if (sliceRole === "start") {
+        nextVariant.overlay = {
+          playbackScaleMin: 0.92,
+          playbackScaleMax: 1.06,
+          gain: 0.22,
+          startOffsetMin: 0.04,
+          startOffsetMax: 0.09,
+          filterMode: chooseRandomItem(["bandpass", "highpass"]),
+        };
+      } else if (sliceRole === "tail") {
+        nextVariant.playbackScaleMin = 0.72;
+        nextVariant.playbackScaleMax = 0.92;
+        nextVariant.gain *= 0.9;
+      }
+      break;
+    case "resonant-bell":
+      nextVariant.delaySeconds = Math.max(nextVariant.delaySeconds || 0, 0.024);
+      nextVariant.delayMix = Math.max(nextVariant.delayMix || 0, 0.14);
+      nextVariant.repeatPenalty = 0.64;
+      nextVariant.forceReverse = nextVariant.forceReverse || sliceRole === "tail";
+      nextVariant.resonator = {
+        type: chooseRandomItem(["peaking", "bandpass", "peaking"]),
+        frequency:
+          sliceRole === "start"
+            ? randomRange(1200, 2400)
+            : sliceRole === "core"
+              ? randomRange(760, 1800)
+              : randomRange(620, 1400),
+        q:
+          sliceRole === "core"
+            ? randomRange(3.2, 6.2)
+            : randomRange(2.2, 5.2),
+        gain:
+          sliceRole === "core"
+            ? randomRange(5.5, 9)
+            : randomRange(3.5, 7.2),
+      };
+      if (sliceRole === "tail") {
+        nextVariant.playbackScaleMin = 0.68;
+        nextVariant.playbackScaleMax = 0.86;
+        nextVariant.gain *= 0.88;
+      }
+      break;
+    default:
+      break;
+  }
+
+  return nextVariant;
 }
 
 function applySliceModule(baseVariant, moduleName) {
@@ -2356,6 +2876,97 @@ function applySliceModule(baseVariant, moduleName) {
   return variant;
 }
 
+function buildOccasionalSliceModifiers(style, sliceVariant, sliceProfile, userFeatures) {
+  const modifiers = {};
+  const tone = sliceVariant.tone;
+  const wantsPitchGlide =
+    Math.random() <
+    (tone === "bright" ? 0.34 : tone === "growl" ? 0.28 : 0.38);
+  const wantsTremolo =
+    Math.random() <
+    (tone === "glitch" ? 0.36 : tone === "bright" ? 0.22 : 0.18);
+  const wantsResonator =
+    Math.random() <
+    (tone === "growl" ? 0.34 : tone === "bright" ? 0.18 : 0.24);
+
+  if (wantsPitchGlide) {
+    if (tone === "bright") {
+      modifiers.pitchGlide = {
+        startScale: randomRange(0.94, 1.02),
+        endScale: randomRange(1.08, 1.26),
+      };
+    } else if (tone === "growl") {
+      modifiers.pitchGlide = {
+        startScale: randomRange(1.02, 1.1),
+        endScale: randomRange(0.72, 0.9),
+      };
+    } else {
+      modifiers.pitchGlide = {
+        startScale: randomRange(0.82, 1.16),
+        endScale: randomRange(0.76, 1.28),
+      };
+    }
+  }
+
+  if (wantsTremolo) {
+    modifiers.tremolo = {
+      frequency:
+        tone === "glitch"
+          ? randomRange(18, 42)
+          : tone === "bright"
+            ? randomRange(10, 24)
+            : randomRange(6, 14),
+      depth:
+        tone === "glitch"
+          ? randomRange(0.18, 0.34)
+          : tone === "bright"
+            ? randomRange(0.1, 0.22)
+            : randomRange(0.08, 0.16),
+    };
+  }
+
+  if (wantsResonator) {
+    modifiers.resonator = {
+      type:
+        tone === "growl"
+          ? chooseRandomItem(["bandpass", "peaking", "bandpass"])
+          : chooseRandomItem(["peaking", "bandpass"]),
+      frequency:
+        tone === "bright"
+          ? randomRange(1800, 3600)
+          : tone === "growl"
+            ? randomRange(320, 980)
+            : randomRange(820, 2600),
+      q:
+        tone === "bright"
+          ? randomRange(1.8, 4.8)
+          : tone === "growl"
+            ? randomRange(1.1, 3.2)
+            : randomRange(1.4, 4.2),
+      gain:
+        tone === "bright"
+          ? randomRange(3, 7)
+          : tone === "growl"
+            ? randomRange(2, 5.5)
+            : randomRange(2.5, 6.5),
+    };
+  }
+
+  if (style === "glitch" && Math.random() < 0.16) {
+    modifiers.ringPulse = {
+      frequency: randomRange(32, 78),
+      depth: randomRange(0.16, 0.3),
+    };
+  } else if (userFeatures.brightness > 0.62 && sliceProfile.attack > 0.55 && Math.random() < 0.12) {
+    modifiers.ringPulse = {
+      frequency: randomRange(20, 48),
+      depth: randomRange(0.1, 0.22),
+    };
+  }
+
+  return modifiers;
+}
+
 function createSliceSamples(
   samples,
   start,
@@ -2389,6 +3000,60 @@ function createSliceSamples(
   normalizeSamplePeak(sliceSamples, config.targetPeak);
 
   return sliceSamples;
+}
+
+function buildSmoothJoinProfile(style, sliceVariant, sliceProfile, userFeatures) {
+  let chance = 0;
+
+  if (style === "growl") {
+    chance = 0.34;
+  } else if (style === "squeak") {
+    chance = 0.2;
+  } else {
+    chance = 0.16;
+  }
+
+  if (sliceVariant.tone === "growl") {
+    chance += 0.08;
+  } else if (sliceVariant.tone === "bright") {
+    chance += 0.04;
+  } else {
+    chance -= 0.04;
+  }
+
+  if (userFeatures.duration > 0.56 || userFeatures.rms > 0.48) {
+    chance += 0.05;
+  }
+
+  if (sliceProfile.attack < 0.42) {
+    chance += 0.04;
+  }
+
+  if (Math.random() >= Math.max(0.08, Math.min(0.48, chance))) {
+    return null;
+  }
+
+  if (sliceVariant.tone === "growl") {
+    return {
+      overlapSeconds: randomRange(0.018, 0.05),
+      gapScale: randomRange(0.28, 0.62),
+      gainScale: randomRange(0.9, 0.98),
+    };
+  }
+
+  if (sliceVariant.tone === "bright") {
+    return {
+      overlapSeconds: randomRange(0.01, 0.026),
+      gapScale: randomRange(0.34, 0.72),
+      gainScale: randomRange(0.92, 1),
+    };
+  }
+
+  return {
+    overlapSeconds: randomRange(0.008, 0.02),
+    gapScale: randomRange(0.45, 0.8),
+    gainScale: randomRange(0.9, 0.97),
+  };
 }
 
 function computeUserFeaturesFromAudioBuffer(audioBuffer) {
@@ -2433,6 +3098,7 @@ function computeUserFeaturesFromAudioBuffer(audioBuffer) {
   const attackPosition = computeAttackPosition(monoSamples, peak);
   const roughnessRaw = roughnessAccumulator / Math.max(1, monoSamples.length - 1);
   const zeroCrossingRaw = zeroCrossings / Math.max(1, monoSamples.length - 1);
+  const crestFactorRaw = peak / Math.max(0.0001, rmsRaw);
   const temporalDescriptors = computeTemporalDescriptors(monoSamples, sampleRate, peak, rmsRaw);
   const spectralDescriptors = computeSpectralDescriptors(monoSamples, sampleRate);
 
@@ -2455,6 +3121,13 @@ function computeUserFeaturesFromAudioBuffer(audioBuffer) {
       normalizeRange(spectralDescriptors.spectralFlatness, 0.02, 0.72),
     ),
     burstiness: roundFeature(normalizeRange(temporalDescriptors.burstiness, 0.05, 1.25)),
+    crestFactor: roundFeature(normalizeRange(crestFactorRaw, 1.2, 7.6)),
+    spectralSpread: roundFeature(
+      normalizeRange(spectralDescriptors.spectralSpreadHz, 280, 3400),
+    ),
+    midBandPresence: roundFeature(
+      normalizeRange(spectralDescriptors.midBandPresence, 0.12, 0.82),
+    ),
   };
 
   const hasInvalidFeature = Object.values(rawFeatures).some((value) => !isFiniteFeatureValue(value));
@@ -2472,10 +3145,51 @@ function scheduleCrySlice(offlineContext, destinationNode, slicePlanItem) {
     slicePlanItem.samples,
     slicePlanItem.sampleRate,
   );
-  sourceNode.playbackRate.value = slicePlanItem.playbackRate;
+  const sliceDuration = slicePlanItem.samples.length / slicePlanItem.sampleRate;
+  const playbackDuration = sliceDuration / Math.max(0.01, slicePlanItem.playbackRate);
+  const startTime = slicePlanItem.startTime;
+  const endTime = startTime + playbackDuration;
+  const pitchGlide = slicePlanItem.pitchGlide;
+
+  if (pitchGlide) {
+    sourceNode.playbackRate.setValueAtTime(
+      slicePlanItem.playbackRate * pitchGlide.startScale,
+      startTime,
+    );
+    sourceNode.playbackRate.linearRampToValueAtTime(
+      slicePlanItem.playbackRate * pitchGlide.endScale,
+      endTime,
+    );
+  } else {
+    sourceNode.playbackRate.value = slicePlanItem.playbackRate;
+  }
 
   const sliceGain = offlineContext.createGain();
-  sliceGain.gain.value = slicePlanItem.gain;
+  sliceGain.gain.setValueAtTime(slicePlanItem.gain, startTime);
+
+  if (slicePlanItem.tremolo) {
+    const tremoloOscillator = offlineContext.createOscillator();
+    const tremoloDepth = offlineContext.createGain();
+    tremoloOscillator.type = "sine";
+    tremoloOscillator.frequency.value = slicePlanItem.tremolo.frequency;
+    tremoloDepth.gain.value = slicePlanItem.gain * slicePlanItem.tremolo.depth;
+    tremoloOscillator.connect(tremoloDepth);
+    tremoloDepth.connect(sliceGain.gain);
+    tremoloOscillator.start(startTime);
+    tremoloOscillator.stop(endTime);
+  }
+
+  if (slicePlanItem.ringPulse) {
+    const ringOscillator = offlineContext.createOscillator();
+    const ringDepth = offlineContext.createGain();
+    ringOscillator.type = "square";
+    ringOscillator.frequency.value = slicePlanItem.ringPulse.frequency;
+    ringDepth.gain.value = slicePlanItem.gain * slicePlanItem.ringPulse.depth;
+    ringOscillator.connect(ringDepth);
+    ringDepth.connect(sliceGain.gain);
+    ringOscillator.start(startTime);
+    ringOscillator.stop(endTime);
+  }
 
   let tailNode = sourceNode;
 
@@ -2510,13 +3224,28 @@ function scheduleCrySlice(offlineContext, destinationNode, slicePlanItem) {
     tailNode = brightShelf;
   }
 
+  if (slicePlanItem.resonator) {
+    const resonator = offlineContext.createBiquadFilter();
+    resonator.type = slicePlanItem.resonator.type;
+    resonator.frequency.value = slicePlanItem.resonator.frequency;
+    resonator.Q.value = slicePlanItem.resonator.q;
+    if (slicePlanItem.resonator.type === "peaking") {
+      resonator.gain.value = slicePlanItem.resonator.gain;
+    }
+    tailNode.connect(resonator);
+    tailNode = resonator;
+  }
+
   tailNode.connect(sliceGain);
   sliceGain.connect(destinationNode);
-  sourceNode.start(slicePlanItem.startTime);
+  sourceNode.start(startTime);
 }
 
 function buildSlicePlan(monoSamples, sampleRate, style, userFeatures) {
   const config = getCryStyleConfig(style);
+  const presetName = chooseCryPreset(style, userFeatures);
+  const presetDefinition = getCryPresetDefinition(presetName);
+  const presetSliceShape = resolvePresetSliceShape(config, presetDefinition);
   const loudAnchors = extractLoudAnchors(monoSamples, sampleRate);
 
   if (!loudAnchors.length) {
@@ -2525,16 +3254,25 @@ function buildSlicePlan(monoSamples, sampleRate, style, userFeatures) {
 
   const baseMinimumDuration = 0.68;
   const baseMaximumDuration = 1.45;
-  const durationMultiplier = randomRange(1.35, 2.7);
+  const durationMultiplier =
+    randomRange(1.35, 2.7) *
+    randomRange(presetDefinition.durationScaleMin, presetDefinition.durationScaleMax);
   const minimumDuration = baseMinimumDuration * durationMultiplier;
   const maximumDuration = baseMaximumDuration * durationMultiplier;
   const minimumSlices = config.minSlices;
-  const sliceCountTarget = randomInt(config.minSlices, config.maxSlices);
+  const sliceCountTarget = Math.max(
+    2,
+    randomInt(config.minSlices, config.maxSlices) +
+      (presetDefinition.sliceCountBias || 0) +
+      presetSliceShape.countShift,
+  );
   const slicePlan = [];
   const toneCounts = { bright: 0, growl: 0, glitch: 0 };
+  const roleCounts = {};
   const moduleCounts = {};
   let cursorTime = 0;
   let sliceIndex = 0;
+  let phraseGapInserted = false;
 
   while (
     (slicePlan.length < minimumSlices || cursorTime < minimumDuration) &&
@@ -2542,7 +3280,7 @@ function buildSlicePlan(monoSamples, sampleRate, style, userFeatures) {
     cursorTime < maximumDuration - 0.08
   ) {
     const anchorWindow = chooseRandomItem(loudAnchors.slice(0, Math.min(4, loudAnchors.length)));
-    const sliceDuration = randomRange(config.sliceMin, config.sliceMax);
+    const sliceDuration = randomRange(presetSliceShape.sliceMin, presetSliceShape.sliceMax);
     const sliceSamplesLength = Math.max(1, Math.floor(sliceDuration * sampleRate));
     const jitterSamples = Math.floor(randomRange(-0.035, 0.035) * sampleRate);
     const rawStart =
@@ -2556,10 +3294,26 @@ function buildSlicePlan(monoSamples, sampleRate, style, userFeatures) {
       monoSamples.slice(sliceStart, sliceStart + sliceSamplesLength),
       sampleRate,
     );
+    const sliceRole = presetDefinition.roleSeparated
+      ? getSliceRoleForPreset(presetName, sliceIndex, sliceCountTarget)
+      : "free";
     const baseVariant = buildSliceVariant(style, rawSliceProfile, userFeatures, config);
-    const moduleName = chooseSliceModule(style, rawSliceProfile, userFeatures, sliceIndex);
-    const sliceVariant = applySliceModule(baseVariant, moduleName);
+    const moduleName = chooseSliceModule(
+      style,
+      rawSliceProfile,
+      userFeatures,
+      sliceIndex,
+      presetName,
+      sliceRole,
+    );
+    const sliceVariant = applyPresetRoleToVariant(
+      applySliceModule(baseVariant, moduleName),
+      presetName,
+      sliceRole,
+      style,
+    );
     toneCounts[sliceVariant.tone] = (toneCounts[sliceVariant.tone] || 0) + 1;
+    roleCounts[sliceRole] = (roleCounts[sliceRole] || 0) + 1;
     moduleCounts[moduleName] = (moduleCounts[moduleName] || 0) + 1;
 
     const shouldReverse =
@@ -2593,21 +3347,56 @@ function buildSlicePlan(monoSamples, sampleRate, style, userFeatures) {
       sliceVariant.filterFrequencyMax,
     );
     const slicePlaybackDuration = sliceSamples.length / sampleRate / shapedPlaybackRate;
+    const smoothJoin =
+      slicePlan.length > 0
+        ? buildSmoothJoinProfile(style, sliceVariant, rawSliceProfile, userFeatures)
+        : null;
+    const sliceStartTime = smoothJoin
+      ? Math.max(0, cursorTime - smoothJoin.overlapSeconds)
+      : cursorTime;
+    const occasionalModifiers = buildOccasionalSliceModifiers(
+      style,
+      sliceVariant,
+      rawSliceProfile,
+      userFeatures,
+    );
 
-    if (cursorTime + slicePlaybackDuration > maximumDuration) {
+    if (sliceStartTime + slicePlaybackDuration > maximumDuration) {
       break;
+    }
+
+    if (occasionalModifiers.pitchGlide) {
+      moduleCounts.pitchGlide = (moduleCounts.pitchGlide || 0) + 1;
+    }
+
+    if (occasionalModifiers.tremolo) {
+      moduleCounts.tremolo = (moduleCounts.tremolo || 0) + 1;
+    }
+
+    if (occasionalModifiers.resonator) {
+      moduleCounts.resonator = (moduleCounts.resonator || 0) + 1;
+    }
+
+    if (occasionalModifiers.ringPulse) {
+      moduleCounts.ringPulse = (moduleCounts.ringPulse || 0) + 1;
+    }
+
+    if (smoothJoin) {
+      moduleCounts.smoothJoin = (moduleCounts.smoothJoin || 0) + 1;
     }
 
     slicePlan.push({
       samples: sliceSamples,
-      startTime: cursorTime,
+      startTime: sliceStartTime,
       playbackRate: shapedPlaybackRate,
       filterMode,
       filterFrequency,
       brightShelfGain: sliceVariant.brightShelfGain,
       brightShelfFrequency: sliceVariant.tone === "bright" ? 2400 : 2800,
-      gain: sliceVariant.gain,
+      gain: sliceVariant.gain * (smoothJoin?.gainScale || 1),
       sampleRate,
+      ...occasionalModifiers,
+      resonator: sliceVariant.resonator || occasionalModifiers.resonator,
     });
 
     if (sliceVariant.overlay) {
@@ -2621,20 +3410,22 @@ function buildSlicePlan(monoSamples, sampleRate, style, userFeatures) {
       );
       slicePlan.push({
         samples: sliceSamples,
-        startTime: cursorTime + overlayOffset,
+        startTime: sliceStartTime + overlayOffset,
         playbackRate: overlayPlaybackRate,
         filterMode: sliceVariant.overlay.filterMode,
-        filterFrequency: randomRange(680, 2600),
-        brightShelfGain:
-          sliceVariant.overlay.filterMode === "highpass" ? 5.4 : sliceVariant.brightShelfGain,
-        brightShelfFrequency: 2600,
-        gain: sliceVariant.overlay.gain,
-        sampleRate,
-      });
+          filterFrequency: randomRange(680, 2600),
+          brightShelfGain:
+            sliceVariant.overlay.filterMode === "highpass" ? 5.4 : sliceVariant.brightShelfGain,
+          brightShelfFrequency: 2600,
+          gain: sliceVariant.overlay.gain,
+          sampleRate,
+          ...buildOccasionalSliceModifiers(style, sliceVariant, rawSliceProfile, userFeatures),
+          resonator: sliceVariant.resonator || null,
+        });
       moduleCounts.layered = (moduleCounts.layered || 0) + 1;
     }
 
-    cursorTime += slicePlaybackDuration;
+    cursorTime = sliceStartTime + slicePlaybackDuration;
 
     const shouldRepeat =
       (sliceVariant.forceRepeat ||
@@ -2680,7 +3471,22 @@ function buildSlicePlan(monoSamples, sampleRate, style, userFeatures) {
       }
     }
 
-    cursorTime += randomRange(config.gapMin, config.gapMax);
+    if (
+      presetName === "double-call" &&
+      !phraseGapInserted &&
+      sliceRole === "bridge" &&
+      cursorTime < maximumDuration - 0.2
+    ) {
+      cursorTime += randomRange(
+        presetDefinition.phraseGapMin || 0.08,
+        presetDefinition.phraseGapMax || 0.16,
+      );
+      phraseGapInserted = true;
+      moduleCounts.phraseBreak = (moduleCounts.phraseBreak || 0) + 1;
+    }
+
+    const baseGap = randomRange(config.gapMin, config.gapMax);
+    cursorTime += baseGap * (smoothJoin?.gapScale || 1);
     sliceIndex += 1;
   }
 
@@ -2734,9 +3540,12 @@ function buildSlicePlan(monoSamples, sampleRate, style, userFeatures) {
     totalDuration: Math.max(minimumDuration, Math.min(maximumDuration, cursorTime + 0.04)),
     debugMeta: {
       style,
+      preset: presetName,
       durationMultiplier: Number(durationMultiplier.toFixed(3)),
+      presetSliceScale: Number(presetSliceShape.sliceScale.toFixed(3)),
       sliceCount: slicePlan.length,
       toneCounts,
+      roleCounts,
       moduleCounts,
       targetSliceCount: sliceCountTarget,
       minDuration: Number(minimumDuration.toFixed(3)),
@@ -3802,7 +4611,7 @@ async function saveResultImage() {
     context.fillStyle = "#fff4ef";
     context.font = '32px "NeoDGM", sans-serif';
     context.textAlign = "left";
-    context.fillText("분석 기준: 1~5세대 포켓몬 울음소리 기준", 108, 1225);
+    context.fillText("분석 기준: 1~6세대 포켓몬 울음소리 기준", 108, 1225);
 
     context.font = '26px "NeoDGM", sans-serif';
     drawTextBlock(

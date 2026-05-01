@@ -117,7 +117,7 @@
             </div>
 
             <div class="home-panel home-panel-bottom">
-              <p class="home-generation-note">1~5세대 포켓몬 울음소리 기준</p>
+              <p class="home-generation-note">1~6세대 포켓몬 울음소리 기준</p>
               <button class="button home-cta-button" data-screen-target="record">
                 울음소리 녹음하기
               </button>
@@ -235,14 +235,35 @@
             </div>
 
             <div class="result-panel result-panel-top">
-              <p class="result-kicker">FINAL TYPE SYNTHESIS</p>
-              <h2 id="resultTitle" class="result-title">최종 울음소리 타입</h2>
-              <div class="result-type-badge">
-                <span id="resultPrimaryType" class="result-type-pill type-ghost">고스트</span>
-                <span id="resultTypeDivider" class="result-type-divider">/</span>
-                <span id="resultSecondaryType" class="result-type-pill type-electric">전기</span>
+              <div class="result-hero-grid">
+                <section class="result-type-showcase">
+                  <p class="result-kicker">FINAL TYPE SYNTHESIS</p>
+                  <h2 id="resultTitle" class="result-title">최종 울음소리 타입</h2>
+                  <div class="result-type-badge">
+                    <span id="resultPrimaryType" class="result-type-pill type-ghost">고스트</span>
+                    <span id="resultTypeDivider" class="result-type-divider">/</span>
+                    <span id="resultSecondaryType" class="result-type-pill type-electric">전기</span>
+                  </div>
+                  <p id="resultTypeTitle" class="result-type-title">심야의 번개형</p>
+                </section>
+
+                <section class="result-converted-showcase" aria-labelledby="convertedShowcaseTitle">
+                  <p class="result-audio-kicker">CONVERTED CRY PREVIEW</p>
+                  <h3 id="convertedShowcaseTitle" class="result-audio-title">
+                    완성된 울음소리
+                  </h3>
+                  <p class="result-audio-copy">
+                    인간의 목소리를 잘라내고 재조합해, 당신만의 포켓몬식 울음소리로 완성했습니다.
+                  </p>
+                  <button
+                    id="playConvertedAudioButton"
+                    class="button button-primary result-converted-button"
+                    type="button"
+                  >
+                    변환된 울음소리 듣기
+                  </button>
+                </section>
               </div>
-              <p id="resultTypeTitle" class="result-type-title">심야의 번개형</p>
             </div>
 
             <div class="result-reasoning">
@@ -308,17 +329,6 @@
             </div>
 
             <div class="result-panel result-panel-bottom">
-              <div class="result-audio-buttons">
-                <button id="playOriginalAudioButton" class="button result-audio-button" type="button">
-                  내 원본 듣기
-                </button>
-                <button id="playConvertedAudioButton" class="button result-audio-button" type="button">
-                  변환된 울음소리 듣기
-                </button>
-                <button id="playTopMatchCryButton" class="button result-audio-button" type="button">
-                  실제 울음소리 듣기
-                </button>
-              </div>
               <div class="result-action-buttons">
                 <button id="saveResultImageButton" class="button button-primary" type="button">
                   결과 이미지 저장
