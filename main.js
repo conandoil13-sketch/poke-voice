@@ -228,6 +228,8 @@ const uiMessages = {
     "변환된 울음소리를 재생하지 못했습니다. 이번엔 원본만 들을 수 있습니다.",
   microphoneStartFailed:
     "마이크를 시작하지 못했습니다. 연구 장비를 다시 깨워볼게요. 한 번 더 시도해주세요.",
+  waveformMonitorUnavailable:
+    "파형 모니터가 잠깐 졸고 있습니다. 녹음은 계속 진행할게요.",
   analysisFallback:
     "분석 장치가 살짝 흔들렸습니다. 임시 도감 결과로 이어갑니다.",
 };
@@ -4008,13 +4010,36 @@ async function requestMicrophoneAccess() {
     throw new Error("unsupported");
   }
 
-  return navigator.mediaDevices.getUserMedia({
-    audio: {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
+  const audioConstraints = [
+    {
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
     },
-  });
+    { audio: true },
+  ];
+
+  let lastError = null;
+
+  for (const constraints of audioConstraints) {
+    try {
+      return await navigator.mediaDevices.getUserMedia(constraints);
+    } catch (error) {
+      lastError = error;
+
+      if (
+        error?.name === "NotAllowedError" ||
+        error?.name === "SecurityError" ||
+        error?.name === "NotFoundError"
+      ) {
+        throw error;
+      }
+    }
+  }
+
+  throw lastError || new Error("microphone-unavailable");
 }
 
 async function setupRecordAudioGraph() {
@@ -4030,7 +4055,12 @@ async function setupRecordAudioGraph() {
 
   recordAudioContext = new AudioContextConstructor();
   if (recordAudioContext.state === "suspended") {
-    await recordAudioContext.resume();
+    try {
+      await recordAudioContext.resume();
+    } catch (error) {
+      await teardownRecordAudioGraph();
+      throw error;
+    }
   }
 
   recordSourceNode = recordAudioContext.createMediaStreamSource(mediaStream);
@@ -4178,7 +4208,16 @@ async function startRecordingSequence() {
 
   try {
     mediaStream = await requestMicrophoneAccess();
-    await setupRecordAudioGraph();
+    try {
+      await setupRecordAudioGraph();
+    } catch (graphError) {
+      console.debug("[poke-cry-analyzer] recordAudioGraphUnavailable", graphError);
+      showToast(uiMessages.waveformMonitorUnavailable, {
+        tone: "info",
+        title: "LAB NOTE",
+        duration: 2600,
+      });
+    }
     runRecordingCountdown();
   } catch (error) {
     isRecordingSequenceActive = false;
