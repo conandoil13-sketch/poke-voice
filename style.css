@@ -1,7 +1,6 @@
 @font-face {
   font-family: "NeoDGM";
-  src: url("./assets/fonts/neodgm%20%E1%84%87%E1%85%A9%E1%86%A8%E1%84%89%E1%85%A1%E1%84%87%E1%85%A9%E1%86%AB.ttf")
-    format("truetype");
+  src: url("./assets/fonts/NeoDGM.ttf") format("truetype");
   font-display: swap;
 }
 
